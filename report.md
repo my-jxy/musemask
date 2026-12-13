@@ -59,6 +59,8 @@
 | NetworkInfo 类型 | 已覆盖 | VPN 类型改报 WIFI/MOBILE |
 | 路由和 DNS | 已覆盖 | getLinkProperties 整表改写为画像路由（192.168.1.0/24 + 默认经 192.168.1.1，真机修复：只删 tun 路由会泄漏真实局域网）、LinkAddresses/DHCP 同步、DNS 换 8.8.8.8/1.1.1.1、iface 名清洗；getAllNetworks 过滤 VPN 网络 |
 | 网卡枚举 tun 接口 | 已覆盖 | getNetworkInterfaces 过滤 tun/wg/ppp/tap/utun/vpn 名，getByName/getByIndex 同步；守卫常驻安装，平台返回 null/空枚举时按 ConnectivityManager 重建（开关关时 tun0 仍可见，真机修复） |
+| 系统代理痕迹 | 已覆盖 | getDefaultProxy/LinkProperties.getHttpProxy 返回 null、http(s)/socks 代理系统属性读不到（测试包植入后读回 null）、ProxySelector 恒答 DIRECT、旧版 android.net.Proxy 同步清洗（归 vpn 开关） |
+| Widevine 安全级别 | 已覆盖 | MediaDrm Widevine 属性改写：securityLevel=L1、HDCP_V2_2、deviceUniqueId 按包名确定性派生（归 device 开关） |
 | native 读 /proc/net/route | 未覆盖 | Java hook 盖不住 native 层文件读取，如实标注此限制 |
 | Build 全字段 | 已覆盖 | 15 字段反射改写 + VERSION 三项 + TIME |
 | ro.product/ro.build 属性 | 已覆盖 | SystemProperties 读取路径同步改写 |
