@@ -705,24 +705,12 @@ public class MuseMaskModule extends XposedModule {
                 }
             });
         });
-        safe("locale.configuration", () -> {
-            Class<?> resourcesCls = Class.forName("android.content.res.Resources");
-            hookMethod(resourcesCls.getMethod("getConfiguration"), chain -> {
-                Object config = chain.proceed();
-                if (config instanceof android.content.res.Configuration cfg) {
-                    try {
-                        cfg.setLocales(new android.os.LocaleList(Locale.US));
-                    } catch (Throwable ignored) {}
-                    try {
-                        Field localeField = android.content.res.Configuration.class
-                                .getDeclaredField("locale");
-                        localeField.setAccessible(true);
-                        localeField.set(cfg, Locale.US);
-                    } catch (Throwable ignored) {}
-                }
-                return config;
-            });
-        });
+        // Deliberately no Resources.getConfiguration hook: rewriting
+        // the resource configuration locale flips the target app's
+        // own UI language to English. Locale.getDefault/LocaleList
+        // above cover the usual detection surface, while the UI
+        // keeps the real (Chinese) resource locale — the same split
+        // Android's per-app language feature produces.
     }
 
     // ---------------- SIM / 运营商 ----------------

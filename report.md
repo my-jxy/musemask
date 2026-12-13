@@ -147,3 +147,7 @@
 - RSys 有 VPN 相关字符串（`network_duration_vpn_ms`、`underlying_type_for_vpn`），属通话质量遥测与 VPN 下底层网络选路；其网络监测走 Java ConnectivityManager 回调（已被模块覆盖）。即便通话时原生枚举网卡，也只是通话元数据，不是地区判定。
 - `__system_property_get` 多个库都有，但实际读取的属性名只有 ro.build.changelist、ro.product.manufacturer（RSys 设备适配）、ro.build.version.sdk、ro.arch；无 persist.sys.timezone、无 ro.build.fingerprint 等画像相关属性直读。
 - 无 lspd/xposed/zygisk/magisk/frida 等框架检测字符串；`/proc/self/maps` 只在 startup 与浏览器核心库（崩溃转储/unwindstack 常规用途）。
+
+### 界面语言修复（2026-12-13 22:49–22:57，虚拟屏）
+
+用户发现 Muse 界面部分文字变英文：根源是模块钩了 Resources.getConfiguration 并把资源配置 locale 改成 en-US，App 按英文资源加载界面。已摘掉该钩子，只保留 Locale.getDefault/LocaleList/TimeZone 的伪装；资源配置回到真实 zh_CN，界面恢复中文（与安卓「单应用语言」造成的系统英文+应用中文组合一致）。虚拟屏复验：测试包 locale=en_US、configLocale=zh_CN；Muse 界面（邀请/消息等）恢复中文。
