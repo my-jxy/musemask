@@ -331,6 +331,24 @@ public class MainActivity extends Activity {
                     byIndex == null ? "null" : byIndex.getName()).append('\n');
             sb.append("byNameTun0=").append(
                     java.net.NetworkInterface.getByName("tun0")).append('\n');
+            if (byName != null) {
+                sb.append("ifaceAddrs=").append(byName.getInterfaceAddresses().size())
+                        .append('\n');
+                StringBuilder fb = new StringBuilder("niFields=");
+                for (java.lang.reflect.Field f :
+                        java.net.NetworkInterface.class.getDeclaredFields()) {
+                    fb.append(f.getName()).append(':')
+                            .append(f.getType().getSimpleName()).append(' ');
+                }
+                sb.append(fb).append('\n');
+                StringBuilder ib = new StringBuilder("iaFields=");
+                for (java.lang.reflect.Field f :
+                        java.net.InterfaceAddress.class.getDeclaredFields()) {
+                    ib.append(f.getName()).append(':')
+                            .append(f.getType().getSimpleName()).append(' ');
+                }
+                sb.append(ib).append('\n');
+            }
         } catch (Throwable t) {
             sb.append("byName error: ").append(t).append('\n');
         }

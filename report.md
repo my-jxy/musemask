@@ -119,4 +119,13 @@
 
 ## 独立审查审查（真机修复版 3f0996d，2026-12-13 晚）
 
-总体判断：可继续用，三处修复都站得住。逐条：Fused 合成回调通过（小注：合成计数到顶后 map 条目不清的小泄漏，已修复为到顶即移除条目）；网卡守卫常驻通过（待确认 getByName/getByIndex 与枚举重建是否一致——已给两个入口同样的画像待遇：开关开时从同一画像接口集作答，wlan0 返回画像地址、tun 名返回 null、index 与枚举一致，待装机复验）；路由整表改写通过（蜂窝场景与纯 v4 取舍可接受）。附带：本节上方「是什么」的作用域措辞已对齐动态作用域；仓库默认分支 main 已与 master 同步。
+总体判断：可继续用，三处修复都站得住。逐条：Fused 合成回调通过（小注：合成计数到顶后 map 条目不清的小泄漏，已修复为到顶即移除条目）；网卡守卫常驻通过（待确认 getByName/getByIndex 与枚举重建是否一致——已给两个入口同样的画像待遇：开关开时从同一画像接口集作答，wlan0 返回画像地址、tun 名返回 null、index 与枚举一致）；路由整表改写通过（蜂窝场景与纯 v4 取舍可接受）。附带：本节上方「是什么」的作用域措辞已对齐动态作用域；仓库默认分支 main 已与 master 同步。
+
+### getByName/getByIndex 真机复验（2026-12-13 22:19–22:29，虚拟屏）
+
+在***虚拟屏上装新版模块+测试包复验（证据 `evidence/real-byname-verify-20261213.jpg`），过程抓出并修掉两个真问题：
+
+1. **合成接口对象半成品 NPE**：第一版 getByName 直接返回 allocateInstance 合成的接口，`getInetAddresses()` 抛 NPE（null 数组取长度）。改法：优先拿平台真实接口对象、只把地址字段改写成画像（其余字段平台已初始化）；平台返回 null 才合成，且合成时把所有数组/列表字段扫成非空。
+2. **Android 17 字段布局与旧 libcore 不同**：真机实测 `NetworkInterface` 字段为 `addrs:InetAddress[]`、`bindings:InterfaceAddress[]`、`childs:List`，`InterfaceAddress` 为 `address`/`broadcast:Inet4Address`/`maskLength:short`——此前按旧布局写 addrs/bindings 类型写反、maskLength 字段名写错，反射静默失败导致地址为空。已按真机布局修正（新旧字段名都写）。
+
+最终读数：`interfaces=lo,wlan0`、`byNameWlan0=192.168.1.47, idx=2`、`byIndexName=wlan0`、`byNameTun0=null`、`ifaceAddrs=1`，三个入口与枚举一致；Vector 日志 `hook failed` 计数 0。另：平台 `getByIndex(2)` 本身返回 null，已加回退从画像接口集按 index 作答。枚举重建现优先用真实接口对象（真实 index），与 getByName/getByIndex 的 index 天然一致。

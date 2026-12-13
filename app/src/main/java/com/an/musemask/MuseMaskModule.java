@@ -892,14 +892,24 @@ public class MuseMaskModule extends XposedModule {
             }
         });
         // getByName/getByIndex must agree with the enumeration above:
-        // with cfgVpn on, answer from the same profile interface set
-        // (lo/wlan0/eth0 with profile addresses) instead of letting the
-        // platform hand back the real wlan0 with its LAN address.
+        // with cfgVpn on, never hand back the real wlan0 with its LAN
+        // address. Prefer the platform's real interface object with its
+        // addresses rewritten to the profile (every other field stays
+        // platform-initialized, so address getters cannot NPE on a
+        // half-built synthetic object); fall back to a synthesized
+        // interface only when the platform returns null.
         hookMethod(niCls.getMethod("getByName", String.class), chain -> {
             String name = (String) chain.getArgs().get(0);
-            if (!cfgVpn) return chain.proceed();
+            if (!cfgVpn || Boolean.TRUE.equals(inProfileBuild.get())) {
+                return chain.proceed();
+            }
             if (isVpnInterfaceName(name)) return null;
             try {
+                Object real = chain.proceed();
+                if (real != null) {
+                    rewriteInterfaceAddresses(real, name);
+                    return real;
+                }
                 return findProfileInterface(niCls, name, -1);
             } catch (Throwable t) {
                 mlog("MuseMask vpn.getByName profile failed: " + t);
@@ -907,15 +917,93 @@ public class MuseMaskModule extends XposedModule {
             }
         });
         hookMethod(niCls.getMethod("getByIndex", int.class), chain -> {
-            int index = (Integer) chain.getArgs().get(0);
-            if (!cfgVpn) return chain.proceed();
+            if (!cfgVpn || Boolean.TRUE.equals(inProfileBuild.get())) {
+                return chain.proceed();
+            }
             try {
-                return findProfileInterface(niCls, null, index);
+                Object real = chain.proceed();
+                if (real == null) {
+                    int index = (Integer) chain.getArgs().get(0);
+                    return findProfileInterface(niCls, null, index);
+                }
+                String name = (String) niCls.getMethod("getName").invoke(real);
+                if (isVpnInterfaceName(name)) return null;
+                rewriteInterfaceAddresses(real, name);
+                return real;
             } catch (Throwable t) {
                 mlog("MuseMask vpn.getByIndex profile failed: " + t);
                 return chain.proceed();
             }
         });
+    }
+
+    // Set while building profile interfaces, so the getByName hook
+    // passes through to the platform instead of recursing.
+    private final ThreadLocal<Boolean> inProfileBuild = new ThreadLocal<>();
+
+    // Rewrite a real interface object's addresses to the profile's
+    // (wlan0/eth0 -> 192.168.1.47/24; lo keeps 127.0.0.1). All other
+    // fields stay platform-initialized.
+    private void rewriteInterfaceAddresses(Object ni, String name) {
+        try {
+            if (name == null || name.equals("lo")) return;
+            if (!name.equals("wlan0") && !name.equals("eth0")) return;
+            Class<?> iaCls = Class.forName("java.net.InterfaceAddress");
+            Object ia = makeInterfaceAddress(iaCls, "192.168.1.47", 24, "192.168.1.255");
+            // Android 17 libcore layout (verified on device): addrs is
+            // InetAddress[], bindings is InterfaceAddress[].
+            Object bindings = java.lang.reflect.Array.newInstance(iaCls, 1);
+            java.lang.reflect.Array.set(bindings, 0, ia);
+            setFieldDeepQuiet(ni, "bindings", bindings);
+            setFieldDeepQuiet(ni, "addrs",
+                    new java.net.InetAddress[]{java.net.InetAddress.getByName("192.168.1.47")});
+        } catch (Throwable t) {
+            mlog("MuseMask rewriteInterfaceAddresses failed: " + t);
+        }
+    }
+
+    private static Object makeInterfaceAddress(Class<?> iaCls, String ip,
+                                               int prefix, String broadcast)
+            throws Throwable {
+        Class<?> unsafeCls = Class.forName("sun.misc.Unsafe");
+        Field theUnsafe = unsafeCls.getDeclaredField("theUnsafe");
+        theUnsafe.setAccessible(true);
+        Object unsafe = theUnsafe.get(null);
+        Object ia = unsafeCls.getMethod("allocateInstance", Class.class).invoke(unsafe, iaCls);
+        setFieldDeepQuiet(ia, "address", java.net.InetAddress.getByName(ip));
+        // Android 17 names it maskLength; older libcore networkPrefixLength.
+        setFieldDeepQuiet(ia, "maskLength", (short) prefix);
+        setFieldDeepQuiet(ia, "networkPrefixLength", (short) prefix);
+        if (broadcast != null) {
+            setFieldDeepQuiet(ia, "broadcast", java.net.InetAddress.getByName(broadcast));
+        }
+        sweepNonNullFields(ia);
+        return ia;
+    }
+
+    // An allocateInstance object has every field null/zero; platform
+    // getters dereference array/list fields unchecked, so sweep them
+    // to empty instances to keep synthetic objects safe to read.
+    private static void sweepNonNullFields(Object obj) {
+        try {
+            for (Class<?> c = obj.getClass(); c != null; c = c.getSuperclass()) {
+                for (Field f : c.getDeclaredFields()) {
+                    try {
+                        if (java.lang.reflect.Modifier.isStatic(f.getModifiers())) continue;
+                        f.setAccessible(true);
+                        if (f.get(obj) != null) continue;
+                        Class<?> t = f.getType();
+                        if (t.isArray()) {
+                            f.set(obj, java.lang.reflect.Array.newInstance(t.getComponentType(), 0));
+                        } else if (java.util.List.class.isAssignableFrom(t)) {
+                            f.set(obj, new ArrayList<>());
+                        } else if (t == String.class) {
+                            f.set(obj, "");
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            }
+        } catch (Throwable ignored) {}
     }
 
     // The profile interface set shared by the enumeration rebuild and
@@ -984,8 +1072,27 @@ public class MuseMaskModule extends XposedModule {
                             }
                         }
                         if (ip == null) continue;
-                        out.add(makeInterface(niCls, iface, index++, ip, prefix,
-                                broadcastOf(ip, prefix)));
+                        // Prefer the platform's real interface object
+                        // (real index, all fields initialized) with
+                        // addresses rewritten; synthesize only when
+                        // the platform will not hand one back.
+                        Object real = null;
+                        try {
+                            inProfileBuild.set(Boolean.TRUE);
+                            real = niCls.getMethod("getByName", String.class)
+                                    .invoke(null, iface);
+                        } catch (Throwable ignored) {
+                        } finally {
+                            inProfileBuild.remove();
+                        }
+                        if (real != null) {
+                            rewriteInterfaceAddresses(real, iface);
+                            out.add(real);
+                            index++;
+                        } else {
+                            out.add(makeInterface(niCls, iface, index++, ip, prefix,
+                                    broadcastOf(ip, prefix)));
+                        }
                     } catch (Throwable ignored) {}
                 }
             }
@@ -1078,18 +1185,15 @@ public class MuseMaskModule extends XposedModule {
         setFieldDeepQuiet(ni, "name", name);
         setFieldDeepQuiet(ni, "index", index);
         Class<?> iaCls = Class.forName("java.net.InterfaceAddress");
-        Object ia = unsafeCls.getMethod("allocateInstance", Class.class).invoke(unsafe, iaCls);
-        setFieldDeepQuiet(ia, "address", java.net.InetAddress.getByName(ip));
-        setFieldDeepQuiet(ia, "networkPrefixLength", (short) prefix);
-        if (broadcast != null) {
-            setFieldDeepQuiet(ia, "broadcast", java.net.InetAddress.getByName(broadcast));
-        }
-        Object addrs = java.lang.reflect.Array.newInstance(iaCls, 1);
-        java.lang.reflect.Array.set(addrs, 0, ia);
-        setFieldDeepQuiet(ni, "addrs", addrs);
-        setFieldDeepQuiet(ni, "children", new ArrayList<>());
-        setFieldDeepQuiet(ni, "bindings",
+        Object ia = makeInterfaceAddress(iaCls, ip, prefix, broadcast);
+        Object bindings = java.lang.reflect.Array.newInstance(iaCls, 1);
+        java.lang.reflect.Array.set(bindings, 0, ia);
+        setFieldDeepQuiet(ni, "bindings", bindings);
+        setFieldDeepQuiet(ni, "addrs",
                 new java.net.InetAddress[]{java.net.InetAddress.getByName(ip)});
+        setFieldDeepQuiet(ni, "childs", new ArrayList<>());
+        setFieldDeepQuiet(ni, "children", new ArrayList<>());
+        sweepNonNullFields(ni);
         return ni;
     }
 
