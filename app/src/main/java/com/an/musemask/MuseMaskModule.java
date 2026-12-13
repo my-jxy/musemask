@@ -671,22 +671,51 @@ public class MuseMaskModule extends XposedModule {
 
     // ---------------- 时区 / 语言 ----------------
 
+    private static boolean isRnI18nCaller() {
+        // UI/reporting paths that legitimately need the real locale:
+        // RN i18n modules, ICU (JS Intl derives its default locale
+        // through it), and any locale/language helper. Detection
+        // callers outside these still see en_US.
+        for (StackTraceElement e : Thread.currentThread().getStackTrace()) {
+            String cn = e.getClassName().toLowerCase(Locale.US);
+            if (cn.contains("i18n") || cn.contains("locale")
+                    || cn.contains("localization") || cn.contains("intl")
+                    || cn.contains("icu") || cn.contains("hermes")
+                    || cn.contains("language")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private void hookTimeZoneLocale() throws Throwable {
         safe("timezone.sysprops", this::hookTzSystemProperties);
         hookMethod(find(TimeZone.class, "getDefault"),
                 chain -> TimeZone.getTimeZone(TZ_ID));
         hookMethod(find(ZoneId.class, "systemDefault"),
                 chain -> ZoneId.of(TZ_ID));
-        hookMethod(find(Locale.class, "getDefault"),
-                chain -> Locale.US);
+        // Caller-aware: React Native's I18nManager derives the JS
+        // UI language from Locale.getDefault(), so returning en_US
+        // to it flips RN screens (and server-generated activity
+        // titles keyed off the reported locale) to English. Let the
+        // RN i18n path see the real locale; every other caller
+        // still gets en_US.
+        hookMethod(find(Locale.class, "getDefault"), chain -> {
+            if (isRnI18nCaller()) return chain.proceed();
+            return Locale.US;
+        });
         try {
             hookMethod(find(Locale.class, "getDefault", Locale.Category.class),
-                    chain -> Locale.US);
+                    chain -> {
+                        if (isRnI18nCaller()) return chain.proceed();
+                        return Locale.US;
+                    });
         } catch (Throwable ignored) {
         }
         safe("locale.localeList", () -> {
             Class<?> localeListCls = Class.forName("android.os.LocaleList");
             hookMethod(localeListCls.getMethod("getDefault"), chain -> {
+                if (isRnI18nCaller()) return chain.proceed();
                 try {
                     return localeListCls.getMethod("forLanguageTags", String.class)
                             .invoke(null, "en-US");
@@ -703,6 +732,18 @@ public class MuseMaskModule extends XposedModule {
                 } catch (Throwable t) {
                     return chain.proceed();
                 }
+            });
+        });
+        // ICU's default locale feeds JS Intl and date/number
+        // formatting in the UI; keep it real so the interface and
+        // the locale reported to the server stay Chinese. The
+        // spoofed surface (Locale.getDefault for non-UI callers,
+        // timezone, carrier, GPS, IP) is unchanged.
+        safe("locale.icuDefault", () -> {
+            Class<?> ulocaleCls = Class.forName("android.icu.util.ULocale");
+            hookMethod(ulocaleCls.getMethod("getDefault"), chain -> {
+                Object real = chain.proceed();
+                return real;
             });
         });
         // Deliberately no Resources.getConfiguration hook: rewriting
