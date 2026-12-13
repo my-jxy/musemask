@@ -138,3 +138,12 @@
 2. **基站 Cell ID 重复 2147483647**——实为信号 toString 里的 `cqiTableIndex=2147483647`（UNAVAILABLE）每条都有；CellIdentity 的 ci 字段在 Android 17 上反射写不进去（与网卡字段同类问题）。已改用 CellIdentityLte/Nr 真实构造器建身份（按参数类型填充、additionalPlmns 用 ArraySet），并把 LTE/NR 的 cqiTableIndex 设为 1。复验 getter 读数：ci=9876543/9876544/9876550、pci=210/211/98、tac=12345、earfcn=2050/600、NR nci=123456789，cqiTableIndex=1。注：Android 17 的 CellIdentityLte.toString 本身不打印 ci/pci/tac，须用 getter 核对。NR 邻区 timingAdvance 保持 UNAVAILABLE（真实邻区常见）。
 3. **VPN 状态 false**——模块本职，Java 层各入口已对齐；native 层限制见已知限制，不变。
 4. **安全补丁 2026-03-05 偏旧**——已刷到 2026-11-05，构建号同步 CP1A.261105.001、增量号 15234781、Build.TIME 与 UA/指纹/属性表全套对齐。复验 `versionPatch=2026-11-05`、UA Build/CP1A.261105.001。
+
+### Muse 原生库扫描（2026-12-13 22:46–22:52，真机 APK 静态检查）
+
+扫了 com.facebook.aura 全部 51 个 arm64 原生库（base + browser_engine split）的符号与字符串，结论：native 层风险低，暂不补 Zygisk 原生钩子。
+
+- `getifaddrs` 只出现在 librsysmergedlatest.so（Meta RSys 音视频通话栈，WebRTC 系 ICE 候选收集的常规用法）；全部库无 `tun0` 字符串、无 `/proc/net/*` 读取。
+- RSys 有 VPN 相关字符串（`network_duration_vpn_ms`、`underlying_type_for_vpn`），属通话质量遥测与 VPN 下底层网络选路；其网络监测走 Java ConnectivityManager 回调（已被模块覆盖）。即便通话时原生枚举网卡，也只是通话元数据，不是地区判定。
+- `__system_property_get` 多个库都有，但实际读取的属性名只有 ro.build.changelist、ro.product.manufacturer（RSys 设备适配）、ro.build.version.sdk、ro.arch；无 persist.sys.timezone、无 ro.build.fingerprint 等画像相关属性直读。
+- 无 lspd/xposed/zygisk/magisk/frida 等框架检测字符串；`/proc/self/maps` 只在 startup 与浏览器核心库（崩溃转储/unwindstack 常规用途）。
