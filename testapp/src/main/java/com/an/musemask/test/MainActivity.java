@@ -105,6 +105,36 @@ public class MainActivity extends Activity {
                         runOnUiThread(() -> out.append("\n" + s));
                     }
                 }, Looper.getMainLooper());
+                // Fused LocationCallback path (review item 1)
+                try {
+                    com.google.android.gms.location.FusedLocationProviderClient fused =
+                            com.google.android.gms.location.LocationServices
+                                    .getFusedLocationProviderClient(this);
+                    com.google.android.gms.location.LocationRequest req =
+                            new com.google.android.gms.location.LocationRequest.Builder(
+                                    com.google.android.gms.location.Priority
+                                            .PRIORITY_HIGH_ACCURACY, 1000)
+                                    .setMaxUpdates(2).build();
+                    fused.requestLocationUpdates(req,
+                            new com.google.android.gms.location.LocationCallback() {
+                                @Override
+                                public void onLocationResult(
+                                        com.google.android.gms.location.LocationResult result) {
+                                    String s = "fusedCallback last="
+                                            + fmtLoc(result.getLastLocation())
+                                            + " list=" + result.getLocations().size();
+                                    Log.i(TAG, s);
+                                    runOnUiThread(() -> out.append("\n" + s));
+                                }
+                            }, Looper.getMainLooper());
+                    fused.getLastLocation().addOnSuccessListener(loc -> {
+                        String s = "fusedTask=" + fmtLoc(loc);
+                        Log.i(TAG, s);
+                        runOnUiThread(() -> out.append("\n" + s));
+                    });
+                } catch (Throwable t) {
+                    sb.append("fused error: ").append(t).append('\n');
+                }
             }
         } catch (Throwable t) {
             sb.append("location error: ").append(t).append('\n');
@@ -144,6 +174,13 @@ public class MainActivity extends Activity {
                 }
             }
             sb.append("defaultSubId=").append(SubscriptionManager.getDefaultSubscriptionId()).append('\n');
+            SubscriptionInfo byId = sm.getActiveSubscriptionInfo(1);
+            sb.append("subById=").append(byId == null ? "null"
+                    : byId.getCarrierName() + "/" + byId.getNumber()).append('\n');
+            SubscriptionInfo bySlot = sm.getActiveSubscriptionInfoForSimSlotIndex(0);
+            sb.append("subBySlot=").append(bySlot == null ? "null"
+                    : bySlot.getCarrierName() + "/" + bySlot.getNumber()).append('\n');
+            sb.append("radioVersion=").append(android.os.Build.getRadioVersion()).append('\n');
         } catch (Throwable t) {
             sb.append("subscription error: ").append(t).append('\n');
         }
@@ -165,6 +202,10 @@ public class MainActivity extends Activity {
                 sb.append("wifi.RSSI=").append(wi.getRssi()).append('\n');
                 sb.append("wifi.linkSpeed=").append(wi.getLinkSpeed()).append('\n');
                 sb.append("wifi.frequency=").append(wi.getFrequency()).append('\n');
+                sb.append("wifi.ip=").append(intToIp(wi.getIpAddress()))
+                        .append(" tx=").append(wi.getTxLinkSpeedMbps())
+                        .append(" rx=").append(wi.getRxLinkSpeedMbps())
+                        .append(" std=").append(wi.getWifiStandard()).append('\n');
             } else {
                 sb.append("wifi.info=null\n");
             }
@@ -173,7 +214,10 @@ public class MainActivity extends Activity {
             if (scans != null) {
                 for (android.net.wifi.ScanResult r : scans) {
                     sb.append(" scan ").append(r.SSID).append(' ').append(r.BSSID)
-                            .append(' ').append(r.level).append('\n');
+                            .append(' ').append(r.level)
+                            .append(" w=").append(r.channelWidth)
+                            .append(" c0=").append(r.centerFreq0)
+                            .append(" std=").append(r.getWifiStandard()).append('\n');
                 }
             }
         } catch (Throwable t) {
@@ -299,12 +343,23 @@ public class MainActivity extends Activity {
                 sb.append("locExtras mock=").append(last2.isFromMockProvider())
                         .append(" speed=").append(last2.getSpeed())
                         .append(" alt=").append(last2.getAltitude())
-                        .append(" bearing=").append(last2.getBearing()).append('\n');
+                        .append(" bearing=").append(last2.getBearing())
+                        .append(" sats=").append(last2.getExtras() != null
+                                ? last2.getExtras().getInt("satellites", -1) : -1)
+                        .append('\n');
             }
             lm2.registerGnssStatusCallback(new android.location.GnssStatus.Callback() {
                 @Override
                 public void onSatelliteStatusChanged(android.location.GnssStatus status) {
-                    Log.i(TAG, "gnss satellites=" + status.getSatelliteCount());
+                    int used = 0;
+                    StringBuilder sats = new StringBuilder();
+                    for (int i = 0; i < status.getSatelliteCount(); i++) {
+                        if (status.usedInFix(i)) used++;
+                        sats.append(status.getConstellationType(i)).append(':')
+                                .append(status.getCarrierFrequencyHz(i) / 1e6f).append(' ');
+                    }
+                    Log.i(TAG, "gnss satellites=" + status.getSatelliteCount()
+                            + " usedInFix=" + used + " freqs=" + sats);
                 }
             }, new android.os.Handler(Looper.getMainLooper()));
         } catch (Throwable t) {
@@ -319,6 +374,11 @@ public class MainActivity extends Activity {
                 sb.append("linkProps iface=").append(lp.getInterfaceName())
                         .append(" dns=").append(lp.getDnsServers())
                         .append(" routes=").append(lp.getRoutes().size()).append('\n');
+                for (android.net.RouteInfo r : lp.getRoutes()) {
+                    sb.append(" route dest=").append(r.getDestination())
+                            .append(" gw=").append(r.getGateway())
+                            .append(" iface=").append(r.getInterface()).append('\n');
+                }
             }
             sb.append("allNetworks=").append(cm2.getAllNetworks().length).append('\n');
         } catch (Throwable t) {

@@ -45,7 +45,7 @@
 |---|---|---|
 | 定位 getLastKnownLocation | 已覆盖 | 返回伪造 Whittier 漂移坐标，模拟器验证通过 |
 | 定位回调（requestLocationUpdates/singleUpdate/getCurrentLocation） | 已覆盖 | 包装 LocationListener/Consumer 替换坐标 |
-| FusedLocation（GMS） | 部分 | 反射 hook Task.getResult/addOnSuccessListener/LocationResult.extractResult；GMS 类不在目标进程时跳过。Fused 在 GMS 进程侧的原始计算不在本模块作用域内，目标进程读到的结果被替换 |
+| FusedLocation（GMS） | 已覆盖 | Task.getResult/addOnSuccessListener（基类+具体实现类动态 hook）、LocationResult.create/getLastLocation/getLocations/extractResult、LocationCallback 回调、FusedLocationProviderClient.getLastLocation/getCurrentLocation（工厂拦截后对 impl 类动态 hook，返回伪造结果的已完成 Task）。GMS 类经目标包 classloader 解析。Fused 在 GMS 进程侧的原始计算不在本模块作用域内，目标进程读到的结果被替换 |
 | isFromMockProvider | 已覆盖 | isFromMockProvider/isMock 均返回 false，验证 mock=false |
 | 坐标漂移 | 已覆盖 | ±约 55m 漂移，不钉死单点 |
 | 速度/方向/海拔 | 已覆盖 | speed 0.2–1.0 m/s、bearing 缓变、alt 约 38m，精度字段齐全 |
@@ -80,6 +80,20 @@
 | 贯穿：开关独立完整透传 | 已覆盖 | 7 个开关默认全开，关掉一项不装该组 hook、完整透传原值 |
 | 贯穿：WebView UA | 已覆盖 | getDefaultUserAgent 与 WebSettings 实际 UA 均改写为 Pixel 9 Pro（保留真实 Chrome 版本号） |
 | 贯穿：Client Hints | 部分 | WebView 网络层 UA/Client Hints 由 Chromium native 读系统属性生成；Java hook 覆盖 Java API 读取路径，native 发出的请求头不在覆盖内，如实标注 |
+
+## 评审修复轮（2026-12-13 晚，独立审查评审 9 条）
+
+独立审查评审（main a0cd3ad）提出 9 条问题，已全部修复并在 Vector 3120 模拟器复验（证据 `evidence/logcat-v6-final.txt`、`evidence/shot-v6-final4.png`）：
+
+1. **Fused LocationCallback 路径**：补 LocationResult.create/getLastLocation/getLocations 与 onLocationResult 拦截。复验中发现两层坑并修复：GMS 类必须经目标包 classloader 解析（模块自身 classloader 找不到，整组 hook 会静默跳过）；`FusedLocationProviderClient` 与 `Task.getResult` 均为抽象声明，须拦截 `LocationServices` 工厂、对返回的 impl 类（zzbi）动态 hook，`getLastLocation/getCurrentLocation` 直接返回伪造结果的已完成 Task。复验：fusedCallback 与 fusedTask 均返回 Whittier 坐标。
+2. **WifiInfo.getIpAddress**：改回本机 192.168.1.47（原误报网关 .1），与 DhcpInfo/合成 wlan0 一致。
+3. **UA 一致性**：getDefaultUserAgent 改走 rewriteUa 保留真实 Chrome 版本号，复验两个 UA 均为 Chrome/124.0.6367.219。
+4. **空路由**：LinkProperties 清洗后路由为空时合成默认路由 0.0.0.0/0 经 192.168.1.1，复验 routes=1。
+5. **漂移拟真**：改慢速随机游走，速度/方向由相邻点位移计算；extras satellites 与 GnssStatus usedInFix 对齐（11）；载波频率按星座修正（GLONASS 1602.5625/1603.125、北斗 1561.098）。
+6. **信号抖动**：RSSI/rsrp/扫描信号加 ±3dB 级抖动（复验 RSSI -49~-53、cellDbm -84~-88 波动）。
+7. **开关解耦**：系统属性 locale/timezone hook 独立于机型开关安装（tz 开关门控）。
+8. **小口子**：订阅按 id/卡槽查询（subById/subBySlot=AT&T/+15625550147）、SubscriptionInfo.number 与 getLine1Number 对齐、onDisplayInfoChanged 拦截、Build.getRadioVersion 改 Pixel 基带串、Wi-Fi tx 速率/标准/ScanResult channelWidth 对齐（866Mbps/std=5）。
+9. **收尾**：删死代码、类头注释更新为七项。
 
 ## 已知限制汇总
 

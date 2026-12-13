@@ -41,8 +41,10 @@ import io.github.libxposed.api.XposedModule;
 import io.github.libxposed.api.XposedModuleInterface;
 
 /**
- * Muse 伪装模块 v1：定位 / 时区语言 / SIM / VPN 痕迹，全部 Java 层 hook。
- * 固定口径：Whittier (33.965,-118.036)、America/Los_Angeles、AT&T 310410。
+ * Muse 伪装模块：定位 / 时区语言 / SIM / VPN 痕迹 / 机型 / Wi-Fi / 基站，
+ * 七项共用一份「美国画像」档案，全部 Java 层 hook。
+ * 固定口径：Whittier (33.965,-118.036)、America/Los_Angeles、AT&T 310410、
+ * Pixel 9 Pro 美版、NETGEAR-5G。
  */
 public class MuseMaskModule extends XposedModule {
 
@@ -56,6 +58,8 @@ public class MuseMaskModule extends XposedModule {
     private static final String CARRIER = "AT&T";
     private static final String COUNTRY = "us";
 
+    private ClassLoader appLoader;
+
     private boolean cfgLoc = true;
     private boolean cfgTz = true;
     private boolean cfgSim = true;
@@ -66,6 +70,7 @@ public class MuseMaskModule extends XposedModule {
 
     private void mlog(String msg) {
         log(android.util.Log.INFO, "MuseMask", msg);
+        android.util.Log.i("MuseMaskDiag", msg);
     }
 
     @Override
@@ -74,6 +79,7 @@ public class MuseMaskModule extends XposedModule {
         if (!TARGET_AURA.equals(pkg) && !TARGET_TEST.equals(pkg)) {
             return;
         }
+        appLoader = param.getClassLoader();
         readConfig();
         mlog("MuseMask active in " + pkg + " loc=" + cfgLoc + " tz=" + cfgTz
                 + " sim=" + cfgSim + " vpn=" + cfgVpn
@@ -123,27 +129,99 @@ public class MuseMaskModule extends XposedModule {
 
     // ---------------- 定位 ----------------
 
-    static Location fakeLocation(String provider) {
+    // Slow random walk: position drifts with momentum so consecutive fixes,
+    // reported speed and bearing all agree (speed = displacement / dt).
+    private static double walkLat = BASE_LAT;
+    private static double walkLng = BASE_LNG;
+    private static double walkVelLat = 0;   // m/s, north component
+    private static double walkVelLng = 0;   // m/s, east component
+    private static long walkLastMs = 0;
+    private static float walkLastSpeed = 0.3f;
+    private static float walkLastBearing = 0f;
+    private static double walkAlt = 38d;
+
+    private static final double METERS_PER_DEG_LAT = 111_320.0;
+
+    static synchronized Location fakeLocation(String provider) {
+        long now = System.currentTimeMillis();
+        double dt = walkLastMs == 0 ? 1.0 : Math.max(0.05, (now - walkLastMs) / 1000.0);
+        walkLastMs = now;
+        // velocity random walk with damping; cap at a slow stroll (1.2 m/s)
+        walkVelLat = walkVelLat * 0.85 + (Math.random() - 0.5) * 0.25;
+        walkVelLng = walkVelLng * 0.85 + (Math.random() - 0.5) * 0.25;
+        double speedNow = Math.hypot(walkVelLat, walkVelLng);
+        if (speedNow > 1.2) {
+            walkVelLat *= 1.2 / speedNow;
+            walkVelLng *= 1.2 / speedNow;
+        }
+        double dLatM = walkVelLat * dt;
+        double dLngM = walkVelLng * dt;
+        double newLat = walkLat + dLatM / METERS_PER_DEG_LAT;
+        double newLng = walkLng + dLngM
+                / (METERS_PER_DEG_LAT * Math.cos(Math.toRadians(BASE_LAT)));
+        // stay within ~80 m of the base point; steer back when drifting out
+        double distM = Math.hypot((newLat - BASE_LAT) * METERS_PER_DEG_LAT,
+                (newLng - BASE_LNG) * METERS_PER_DEG_LAT
+                        * Math.cos(Math.toRadians(BASE_LAT)));
+        if (distM > 80) {
+            walkVelLat = (BASE_LAT - walkLat) * METERS_PER_DEG_LAT * 0.02;
+            walkVelLng = (BASE_LNG - walkLng) * METERS_PER_DEG_LAT
+                    * Math.cos(Math.toRadians(BASE_LAT)) * 0.02;
+            newLat = walkLat + walkVelLat * dt / METERS_PER_DEG_LAT;
+            newLng = walkLng + walkVelLng * dt
+                    / (METERS_PER_DEG_LAT * Math.cos(Math.toRadians(BASE_LAT)));
+        }
+        double dispM = Math.hypot((newLat - walkLat) * METERS_PER_DEG_LAT,
+                (newLng - walkLng) * METERS_PER_DEG_LAT
+                        * Math.cos(Math.toRadians(BASE_LAT)));
+        walkLat = newLat;
+        walkLng = newLng;
+        if (dispM > 0.01) {
+            walkLastSpeed = (float) (dispM / dt);
+            double brg = Math.toDegrees(Math.atan2(walkVelLng, walkVelLat));
+            walkLastBearing = (float) ((brg + 360) % 360);
+        }
+        walkAlt += (Math.random() - 0.5) * 0.15;
+        walkAlt = Math.max(36.5, Math.min(39.5, walkAlt));
+
         Location l = new Location(provider != null ? provider : LocationManager.GPS_PROVIDER);
-        double lat = BASE_LAT + (Math.random() - 0.5) * 0.001;
-        double lng = BASE_LNG + (Math.random() - 0.5) * 0.001;
-        l.setLatitude(lat);
-        l.setLongitude(lng);
+        l.setLatitude(walkLat);
+        l.setLongitude(walkLng);
         l.setAccuracy(5f + (float) (Math.random() * 10f));
-        // plausible profile: Whittier elevation ~38 m, near-stationary with micro movement
-        l.setAltitude(38d + (Math.random() - 0.5) * 1.2);
-        l.setSpeed(0.2f + (float) (Math.random() * 0.8));
-        double bearing = (System.currentTimeMillis() / 60000.0 * 7.0) % 360.0;
-        l.setBearing((float) bearing);
+        l.setAltitude(walkAlt);
+        l.setSpeed(walkLastSpeed);
+        l.setBearing(walkLastBearing);
         try { l.setVerticalAccuracyMeters(3f + (float) (Math.random() * 3)); } catch (Throwable ignored) {}
         try { l.setSpeedAccuracyMetersPerSecond(0.3f + (float) (Math.random() * 0.4)); } catch (Throwable ignored) {}
         try { l.setBearingAccuracyDegrees(8f + (float) (Math.random() * 10)); } catch (Throwable ignored) {}
-        l.setTime(System.currentTimeMillis());
+        l.setTime(now);
         l.setElapsedRealtimeNanos(SystemClock.elapsedRealtimeNanos());
         Bundle extras = new Bundle();
-        extras.putInt("satellites", 9);
+        extras.putInt("satellites", SAT_USED_IN_FIX);
         l.setExtras(extras);
         return l;
+    }
+
+    // Satellite table shared by GnssStatus and the location extras so the
+    // visible count, used-in-fix count and carrier frequencies all agree.
+    // constellation: 1=GPS, 3=GLONASS, 5=BEIDOU, 6=GALILEO
+    // columns: constellation, svid, baseCn0, carrierHz, usedInFix(1/0)
+    private static final float[][] SAT_TABLE = {
+            {1, 5, 38, 1575.42e6f, 1}, {1, 9, 34, 1575.42e6f, 1},
+            {1, 12, 41, 1575.42e6f, 1}, {1, 15, 29, 1575.42e6f, 1},
+            {1, 21, 36, 1575.42e6f, 1}, {1, 25, 31, 1575.42e6f, 1},
+            {1, 29, 27, 1575.42e6f, 1}, {1, 31, 25, 1575.42e6f, 1},
+            {6, 11, 33, 1575.42e6f, 1}, {6, 19, 30, 1575.42e6f, 1},
+            {6, 24, 28, 1575.42e6f, 0}, {3, 7, 26, 1602.5625e6f, 1},
+            {3, 18, 24, 1603.125e6f, 0}, {5, 21, 22, 1561.098e6f, 0},
+    };
+
+    private static final int SAT_USED_IN_FIX = countUsedInFix();
+
+    private static int countUsedInFix() {
+        int n = 0;
+        for (float[] s : SAT_TABLE) if (s[4] == 1) n++;
+        return n;
     }
 
     private LocationListener wrapListener(LocationListener orig) {
@@ -255,18 +333,13 @@ public class MuseMaskModule extends XposedModule {
             }
             if (addSat == null) return null;
             addSat.setAccessible(true);
-            // constellation: 1=GPS, 3=GLONASS, 5=BEIDOU, 6=GALILEO
-            int[][] sats = {
-                    {1, 5, 38}, {1, 9, 34}, {1, 12, 41}, {1, 15, 29}, {1, 21, 36},
-                    {1, 25, 31}, {1, 29, 27}, {6, 11, 33}, {6, 19, 30}, {6, 24, 28},
-                    {3, 7, 26}, {3, 18, 24}, {5, 21, 22}, {1, 31, 25},
-            };
-            for (int i = 0; i < sats.length; i++) {
-                float cn0 = sats[i][2] + (float) ((Math.random() - 0.5) * 3);
+            for (int i = 0; i < SAT_TABLE.length; i++) {
+                float[] s = SAT_TABLE[i];
+                float cn0 = s[2] + (float) ((Math.random() - 0.5) * 3);
                 float elevation = 18f + (i * 11) % 55;
                 float azimuth = (i * 47) % 360;
-                addSat.invoke(builder, sats[i][0], sats[i][1], cn0, elevation, azimuth,
-                        true, true, i < 9, true, 1575.42e6f, true, cn0 - 2f);
+                addSat.invoke(builder, (int) s[0], (int) s[1], cn0, elevation, azimuth,
+                        true, true, s[4] == 1, true, s[3], true, cn0 - 2f);
             }
             return (GnssStatus) builderCls.getMethod("build").invoke(builder);
         } catch (Throwable t) {
@@ -275,28 +348,39 @@ public class MuseMaskModule extends XposedModule {
         }
     }
 
-    // Fused location: GMS client classes run in the app process; intercept result delivery.
-    private void hookFused() throws Throwable {
-        Class<?> taskCls;
-        try {
-            taskCls = Class.forName("com.google.android.gms.tasks.Task");
-        } catch (ClassNotFoundException e) {
-            mlog("MuseMask fused: GMS classes absent in this process, skipped");
-            return;
+    // GMS client classes live in the target app's dex, not the module's:
+    // they must be resolved through the app classloader captured in
+    // onPackageReady, otherwise Class.forName silently misses them.
+    private Class<?> gmsClass(String name) throws ClassNotFoundException {
+        if (appLoader != null) {
+            try {
+                return Class.forName(name, false, appLoader);
+            } catch (ClassNotFoundException ignored) {
+            }
         }
-        safe("fused.taskGetResult", () -> {
-            hookMethod(taskCls.getMethod("getResult"), chain -> {
-                Object result = chain.proceed();
-                if (result instanceof Location) {
-                    return fakeLocation(((Location) result).getProvider());
-                }
-                return result;
-            });
-        });
-        safe("fused.taskListener", () -> {
-            Class<?> listenerCls = Class.forName("com.google.android.gms.tasks.OnSuccessListener");
-            for (Method m : taskCls.getDeclaredMethods()) {
-                if (m.getName().equals("addOnSuccessListener") && m.getParameterCount() >= 1
+        return Class.forName(name);
+    }
+
+    private final java.util.Set<Class<?>> taskHookedClasses =
+            java.util.Collections.synchronizedSet(new java.util.HashSet<>());
+
+    // Install getResult + addOnSuccessListener hooks on one concrete Task
+    // class (base Task or its obfuscated implementation), once per class.
+    private void ensureTaskHooks(Class<?> tc) {
+        if (tc == null || !taskHookedClasses.add(tc)) return;
+        safe("fused.taskHooks." + tc.getSimpleName(), () -> {
+            Class<?> listenerCls = gmsClass("com.google.android.gms.tasks.OnSuccessListener");
+            for (Method m : tc.getDeclaredMethods()) {
+                if (m.getName().equals("getResult")) {
+                    hookMethod(m, chain -> {
+                        Object result = chain.proceed();
+                        if (result instanceof Location loc) {
+                            return fakeLocation(loc.getProvider());
+                        }
+                        return result;
+                    });
+                } else if (m.getName().equals("addOnSuccessListener")
+                        && m.getParameterCount() >= 1
                         && m.getParameterTypes()[m.getParameterCount() - 1] == listenerCls) {
                     hookMethod(m, chain -> {
                         List<Object> args = new ArrayList<>(chain.getArgs());
@@ -320,9 +404,75 @@ public class MuseMaskModule extends XposedModule {
                     });
                 }
             }
+            mlog("MuseMask fused: task hooks installed on " + tc.getName());
+            android.util.Log.i("MuseMaskDiag", "task hooks installed on " + tc.getName());
+        });
+    }
+
+    private final java.util.Set<Class<?>> clientHookedClasses =
+            java.util.Collections.synchronizedSet(new java.util.HashSet<>());
+
+    // Hook getLastLocation/getCurrentLocation on the concrete fused client
+    // impl: return an already-completed Task carrying the fake location, so
+    // every listener/getResult path downstream sees only the fake value.
+    private void ensureClientHooks(Class<?> impl) {
+        if (impl == null || !clientHookedClasses.add(impl)) return;
+        safe("fused.clientHooks." + impl.getSimpleName(), () -> {
+            Class<?> tasksCls = gmsClass("com.google.android.gms.tasks.Tasks");
+            Method forResult = tasksCls.getMethod("forResult", Object.class);
+            for (Method m : impl.getDeclaredMethods()) {
+                if (m.getName().equals("getLastLocation")
+                        || m.getName().equals("getCurrentLocation")) {
+                    hookMethod(m, chain ->
+                            forResult.invoke(null, fakeLocation("fused")));
+                }
+            }
+            android.util.Log.i("MuseMaskDiag", "client hooks installed on " + impl.getName());
+        });
+    }
+
+    // Fused location: GMS client classes run in the app process; intercept result delivery.
+    private void hookFused() throws Throwable {
+        Class<?> taskCls;
+        try {
+            taskCls = gmsClass("com.google.android.gms.tasks.Task");
+        } catch (ClassNotFoundException e) {
+            mlog("MuseMask fused: GMS classes absent in this process, skipped");
+            return;
+        }
+        // Task is abstract; the concrete implementation (obfuscated, e.g.
+        // tasks.zza) overrides getResult and the addOn*Listener family, so
+        // base-class hooks alone never fire for
+        // fused.getLastLocation().addOnSuccessListener(...). Hook the base
+        // class plus every concrete class seen at runtime (see
+        // fused.clientTask below).
+        java.util.List<Class<?>> taskClasses = new ArrayList<>();
+        taskClasses.add(taskCls);
+        try {
+            taskClasses.add(gmsClass("com.google.android.gms.tasks.TaskImpl"));
+        } catch (ClassNotFoundException ignored) {
+        }
+        // FusedLocationProviderClient is an interface; its impl is an
+        // obfuscated internal class. Intercept the LocationServices factory
+        // (concrete static) and hook the returned impl class dynamically.
+        safe("fused.clientTask", () -> {
+            Class<?> servicesCls = gmsClass(
+                    "com.google.android.gms.location.LocationServices");
+            for (Method m : servicesCls.getDeclaredMethods()) {
+                if (m.getName().equals("getFusedLocationProviderClient")) {
+                    hookMethod(m, chain -> {
+                        Object client = chain.proceed();
+                        if (client != null) ensureClientHooks(client.getClass());
+                        return client;
+                    });
+                }
+            }
+        });
+        safe("fused.taskHooks", () -> {
+            for (Class<?> tc : taskClasses) ensureTaskHooks(tc);
         });
         safe("fused.extractResult", () -> {
-            Class<?> resultCls = Class.forName("com.google.android.gms.location.LocationResult");
+            Class<?> resultCls = gmsClass("com.google.android.gms.location.LocationResult");
             hookMethod(resultCls.getMethod("extractResult", android.content.Intent.class), chain -> {
                 Object result = chain.proceed();
                 if (result == null) return null;
@@ -334,11 +484,63 @@ public class MuseMaskModule extends XposedModule {
                 }
             });
         });
+        // LocationCallback path: results reach the app as LocationResult and are
+        // read via getLastLocation()/getLocations(). Substitute at creation and
+        // at read time so the callback can never surface a real coordinate.
+        safe("fused.locationResult", () -> {
+            Class<?> resultCls = gmsClass("com.google.android.gms.location.LocationResult");
+            hookMethod(resultCls.getMethod("create", List.class), chain -> {
+                List<Object> args = new ArrayList<>(chain.getArgs());
+                Object listArg = args.get(0);
+                String provider = null;
+                if (listArg instanceof List<?> list && !list.isEmpty()
+                        && list.get(0) instanceof Location first) {
+                    provider = first.getProvider();
+                }
+                args.set(0, List.of(fakeLocation(provider)));
+                return chain.proceed(args.toArray());
+            });
+            hookMethod(resultCls.getMethod("getLastLocation"), chain -> {
+                Object result = chain.proceed();
+                if (result instanceof Location loc) return fakeLocation(loc.getProvider());
+                return result;
+            });
+            hookMethod(resultCls.getMethod("getLocations"), chain -> {
+                Object result = chain.proceed();
+                if (result instanceof List<?> list) {
+                    List<Location> out = new ArrayList<>();
+                    for (Object o : list) {
+                        out.add(fakeLocation(o instanceof Location l ? l.getProvider() : null));
+                    }
+                    return out;
+                }
+                return result;
+            });
+        });
+        // requestLocationUpdates(LocationRequest, LocationCallback, Looper) and
+        // the Executor overload: wrap the callback's onLocationResult delivery by
+        // substituting the LocationResult argument before the app's override runs.
+        safe("fused.locationCallback", () -> {
+            Class<?> callbackCls = gmsClass(
+                    "com.google.android.gms.location.LocationCallback");
+            Class<?> resultCls = gmsClass(
+                    "com.google.android.gms.location.LocationResult");
+            Method onResult = callbackCls.getMethod("onLocationResult", resultCls);
+            hookMethod(onResult, chain -> {
+                List<Object> args = new ArrayList<>(chain.getArgs());
+                try {
+                    args.set(0, resultCls.getMethod("create", List.class)
+                            .invoke(null, List.of(fakeLocation(null))));
+                } catch (Throwable ignored) {}
+                return chain.proceed(args.toArray());
+            });
+        });
     }
 
     // ---------------- 时区 / 语言 ----------------
 
     private void hookTimeZoneLocale() throws Throwable {
+        safe("timezone.sysprops", this::hookTzSystemProperties);
         hookMethod(find(TimeZone.class, "getDefault"),
                 chain -> TimeZone.getTimeZone(TZ_ID));
         hookMethod(find(ZoneId.class, "systemDefault"),
@@ -449,6 +651,20 @@ public class MuseMaskModule extends XposedModule {
         safe("sim.subscriptions", () -> {
             hookMethod(find(SubscriptionManager.class, "getActiveSubscriptionInfoList"),
                     chain -> fakeSubscriptions());
+            // by-id and by-slot lookups must not leak the real subscription
+            for (Method m : SubscriptionManager.class.getDeclaredMethods()) {
+                String n = m.getName();
+                if (n.equals("getActiveSubscriptionInfo")
+                        || n.equals("getActiveSubscriptionInfoForSimSlotIndex")) {
+                    hookMethod(m, chain -> {
+                        List<SubscriptionInfo> subs = fakeSubscriptions();
+                        return subs.isEmpty() ? null : subs.get(0);
+                    });
+                } else if (n.equals("getActiveSubscriptionInfoList")
+                        && m.getParameterCount() == 1) {
+                    hookMethod(m, chain -> fakeSubscriptions());
+                }
+            }
             hookMethod(find(SubscriptionManager.class, "getActiveSubscriptionInfoCount"),
                     chain -> 1);
             hookMethod(find(SubscriptionManager.class, "getDefaultSubscriptionId"),
@@ -472,7 +688,8 @@ public class MuseMaskModule extends XposedModule {
             callBuilder(builderCls, builder, "setSimSlotIndex", new Class<?>[]{int.class}, 0);
             callBuilder(builderCls, builder, "setDisplayName", new Class<?>[]{CharSequence.class}, CARRIER);
             callBuilder(builderCls, builder, "setCarrierName", new Class<?>[]{CharSequence.class}, CARRIER);
-            callBuilder(builderCls, builder, "setNumber", new Class<?>[]{String.class}, "");
+            callBuilder(builderCls, builder, "setNumber", new Class<?>[]{String.class},
+                    "+15625550147");
             callBuilder(builderCls, builder, "setCountryIso", new Class<?>[]{String.class}, COUNTRY);
             try {
                 callBuilder(builderCls, builder, "setMccString", new Class<?>[]{String.class}, "310");
@@ -643,6 +860,37 @@ public class MuseMaskModule extends XposedModule {
         return false;
     }
 
+    private Object makeDefaultRoute() {
+        try {
+            Class<?> routeCls = Class.forName("android.net.RouteInfo");
+            Class<?> prefixCls = Class.forName("android.net.IpPrefix");
+            Object prefix = prefixCls
+                    .getConstructor(java.net.InetAddress.class, int.class)
+                    .newInstance(java.net.InetAddress.getByName("0.0.0.0"), 0);
+            java.net.InetAddress gateway = java.net.InetAddress.getByName("192.168.1.1");
+            // RouteInfo(IpPrefix, InetAddress gateway, String iface, int type)
+            for (java.lang.reflect.Constructor<?> c : routeCls.getDeclaredConstructors()) {
+                Class<?>[] t = c.getParameterTypes();
+                if (t.length == 4 && t[0] == prefixCls) {
+                    c.setAccessible(true);
+                    return c.newInstance(prefix, gateway, "wlan0", 1); // RTN_UNICAST
+                }
+            }
+            // RouteInfo(InetAddress dest, int prefixLength, InetAddress gateway, String iface)
+            for (java.lang.reflect.Constructor<?> c : routeCls.getDeclaredConstructors()) {
+                Class<?>[] t = c.getParameterTypes();
+                if (t.length == 4 && t[0] == java.net.InetAddress.class) {
+                    c.setAccessible(true);
+                    return c.newInstance(java.net.InetAddress.getByName("0.0.0.0"),
+                            0, gateway, "wlan0");
+                }
+            }
+        } catch (Throwable t) {
+            mlog("MuseMask makeDefaultRoute failed: " + t);
+        }
+        return null;
+    }
+
     private void sanitizeLinkProperties(Object lp) {
         if (lp == null) return;
         try {
@@ -657,6 +905,12 @@ public class MuseMaskModule extends XposedModule {
                         iface = (String) route.getClass().getMethod("getInterface").invoke(route);
                     } catch (Throwable ignored) {}
                     if (!isVpnInterfaceName(iface)) kept.add(route);
+                }
+                // A real Wi-Fi network always has a default route; an empty
+                // route table after cleaning is itself anomalous.
+                if (kept.isEmpty()) {
+                    Object def = makeDefaultRoute();
+                    if (def != null) kept.add(def);
                 }
                 routesField.set(lp, kept);
             }
@@ -682,6 +936,8 @@ public class MuseMaskModule extends XposedModule {
     }
 
     // ---------------- 机型（Pixel 9 Pro 美版） ----------------
+
+    private static final String RADIO_VERSION = "g5400c-240912-241104-B-12526952";
 
     private static final String[][] DEVICE_FIELDS = {
             {"MODEL", "Pixel 9 Pro"},
@@ -714,6 +970,8 @@ public class MuseMaskModule extends XposedModule {
             }
         }
         mlog("MuseMask device fields set: " + ok + "/" + DEVICE_FIELDS.length);
+        safe("device.radioVersion", () ->
+                hookMethod(find(Build.class, "getRadioVersion"), chain -> RADIO_VERSION));
         safe("device.sysprops", this::hookSystemProperties);
         safe("device.version", () -> {
             setStaticField(Build.VERSION.class, "SECURITY_PATCH", "2026-03-05");
@@ -763,7 +1021,11 @@ public class MuseMaskModule extends XposedModule {
         safe("device.webviewUa", () -> {
             Class<?> webSettingsCls = Class.forName("android.webkit.WebSettings");
             hookMethod(webSettingsCls.getMethod("getDefaultUserAgent",
-                    android.content.Context.class), chain -> PIXEL_UA);
+                    android.content.Context.class), chain -> {
+                Object r = chain.proceed();
+                if (r instanceof String ua) return rewriteUa(ua);
+                return PIXEL_UA;
+            });
             // getUserAgentString is abstract on WebSettings; hook the concrete
             // implementation class returned by WebView.getSettings() instead.
             Class<?> webViewCls = Class.forName("android.webkit.WebView");
@@ -853,13 +1115,25 @@ public class MuseMaskModule extends XposedModule {
         map.put("ro.build.version.release", "17");
         map.put("ro.build.version.incremental", "14567890");
         map.put("ro.build.date.utc", "1772668800");
-        if (cfgTz) {
-            map.put("persist.sys.timezone", TZ_ID);
-            map.put("ro.product.locale", "en-US");
-            map.put("persist.sys.locale", "en-US");
-            map.put("ro.product.locale.language", "en");
-            map.put("ro.product.locale.country", "US");
-        }
+        map.put("gsm.version.baseband", RADIO_VERSION);
+        installSyspropMap(sp, map);
+    }
+
+    // Locale/timezone properties are installed with the tz hook group, not the
+    // device group, so the tz switch fully controls them on its own.
+    private void hookTzSystemProperties() throws Throwable {
+        Class<?> sp = Class.forName("android.os.SystemProperties");
+        java.util.Map<String, String> map = new java.util.HashMap<>();
+        map.put("persist.sys.timezone", TZ_ID);
+        map.put("ro.product.locale", "en-US");
+        map.put("persist.sys.locale", "en-US");
+        map.put("ro.product.locale.language", "en");
+        map.put("ro.product.locale.country", "US");
+        installSyspropMap(sp, map);
+    }
+
+    private void installSyspropMap(Class<?> sp, java.util.Map<String, String> map)
+            throws Throwable {
         for (Method m : sp.getDeclaredMethods()) {
             if (m.getName().equals("get") && m.getParameterCount() >= 1
                     && m.getParameterTypes()[0] == String.class
@@ -882,12 +1156,21 @@ public class MuseMaskModule extends XposedModule {
         safe("wifi.info", () -> {
             hookMethod(find(WifiInfo.class, "getSSID"), chain -> "\"" + WIFI_SSID + "\"");
             hookMethod(find(WifiInfo.class, "getBSSID"), chain -> WIFI_BSSID);
-            hookMethod(find(WifiInfo.class, "getRssi"), chain -> -52);
+            hookMethod(find(WifiInfo.class, "getRssi"), chain -> jitter(-52, 3));
             hookMethod(find(WifiInfo.class, "getLinkSpeed"), chain -> 866);
             hookMethod(find(WifiInfo.class, "getFrequency"), chain -> 5180);
             hookMethod(find(WifiInfo.class, "getNetworkId"), chain -> 1);
             hookMethod(find(WifiInfo.class, "getMacAddress"), chain -> "02:00:00:00:00:00");
-            hookMethod(find(WifiInfo.class, "getIpAddress"), chain -> 0x0101A8C0); // 192.168.1.1 LE
+            hookMethod(find(WifiInfo.class, "getIpAddress"), chain -> 0x2F01A8C0); // 192.168.1.47 LE
+            safe("wifi.info.extra", () -> {
+                hookMethod(find(WifiInfo.class, "getTxLinkSpeedMbps"), chain -> 866);
+                hookMethod(find(WifiInfo.class, "getRxLinkSpeedMbps"), chain -> 866);
+                hookMethod(find(WifiInfo.class, "getMaxSupportedTxLinkSpeedMbps"), chain -> 866);
+                hookMethod(find(WifiInfo.class, "getMaxSupportedRxLinkSpeedMbps"), chain -> 866);
+                // 866 Mbps on 5180 MHz is 802.11ac 80 MHz 2x2
+                hookMethod(find(WifiInfo.class, "getWifiStandard"),
+                        chain -> android.net.wifi.ScanResult.WIFI_STANDARD_11AC);
+            });
         });
         safe("wifi.scan", () -> {
             hookMethod(find(WifiManager.class, "getScanResults"), chain -> fakeScanResults());
@@ -908,12 +1191,16 @@ public class MuseMaskModule extends XposedModule {
         });
     }
 
+    private static int jitter(int base, int range) {
+        return base + (int) Math.round((Math.random() * 2 - 1) * range);
+    }
+
     private List<ScanResult> fakeScanResults() {
         List<ScanResult> out = new ArrayList<>();
-        out.add(makeScan(WIFI_SSID, WIFI_BSSID, -52, 5180));
-        out.add(makeScan("xfinitywifi", "5c:35:3b:aa:10:22", -71, 2437));
-        out.add(makeScan("ATT-WIFI-5G", "a4:2b:b0:77:9c:01", -78, 5240));
-        out.add(makeScan("HomeWiFi", "8c:3b:ad:55:20:9e", -84, 2412));
+        out.add(makeScan(WIFI_SSID, WIFI_BSSID, jitter(-52, 3), 5180));
+        out.add(makeScan("xfinitywifi", "5c:35:3b:aa:10:22", jitter(-71, 3), 2437));
+        out.add(makeScan("ATT-WIFI-5G", "a4:2b:b0:77:9c:01", jitter(-78, 3), 5240));
+        out.add(makeScan("HomeWiFi", "8c:3b:ad:55:20:9e", jitter(-84, 3), 2412));
         return out;
     }
 
@@ -925,6 +1212,20 @@ public class MuseMaskModule extends XposedModule {
         r.frequency = freq;
         r.capabilities = "[WPA2-PSK-CCMP][RSN-PSK-CCMP][ESS]";
         r.timestamp = SystemClock.elapsedRealtimeNanos() / 1000;
+        // 5 GHz entries are 80 MHz wide (center = bonded channel center);
+        // 2.4 GHz entries are 20 MHz.
+        try {
+            if (freq >= 5000) {
+                r.channelWidth = ScanResult.CHANNEL_WIDTH_80MHZ;
+                r.centerFreq0 = 5210;
+            } else {
+                r.channelWidth = ScanResult.CHANNEL_WIDTH_20MHZ;
+                r.centerFreq0 = freq;
+            }
+            r.centerFreq1 = 0;
+            setFieldDeepQuiet(r, "wifiStandard", ScanResult.WIFI_STANDARD_11AC);
+            setFieldDeepQuiet(r, "mWifiStandard", ScanResult.WIFI_STANDARD_11AC);
+        } catch (Throwable ignored) {}
         return r;
     }
 
@@ -1054,6 +1355,29 @@ public class MuseMaskModule extends XposedModule {
             });
             mlog("MuseMask hook ok: cell.callback.onServiceStateChanged " + cls.getName());
         } catch (Throwable ignored) {}
+        try {
+            Class<?> displayCls = Class.forName("android.telephony.TelephonyDisplayInfo");
+            Method onDisplay = cls.getMethod("onDisplayInfoChanged", displayCls);
+            hookMethod(onDisplay, chain -> {
+                List<Object> args = new ArrayList<>(chain.getArgs());
+                Object fake = fakeDisplayInfo();
+                if (fake != null) args.set(0, fake);
+                return chain.proceed(args.toArray());
+            });
+            mlog("MuseMask hook ok: cell.callback.onDisplayInfoChanged " + cls.getName());
+        } catch (Throwable ignored) {}
+    }
+
+    private Object fakeDisplayInfo() {
+        try {
+            Class<?> displayCls = Class.forName("android.telephony.TelephonyDisplayInfo");
+            // (networkType=NR, overrideNetworkType=NR_NSA)
+            return displayCls.getConstructor(int.class, int.class)
+                    .newInstance(TelephonyManager.NETWORK_TYPE_NR, 3);
+        } catch (Throwable t) {
+            mlog("MuseMask fakeDisplayInfo failed: " + t);
+            return null;
+        }
     }
 
     private Object wrapPhoneStateListener(Object orig) {
@@ -1160,8 +1484,8 @@ public class MuseMaskModule extends XposedModule {
             case "CellSignalStrengthCdma": return new int[]{-75, -90, -75, -90, 8};
             case "CellSignalStrengthWcdma": return new int[]{-75, 0, -85, -10};
             case "CellSignalStrengthTdscdma": return new int[]{-75, 0, -85};
-            case "CellSignalStrengthLte": return new int[]{-65, -85, -10, 12, 12, 2};
-            case "CellSignalStrengthNr": return new int[]{-82, -11, 14, -84, -12, 13};
+            case "CellSignalStrengthLte": return new int[]{-65, jitter(-85, 3), -10, 12, 12, 2};
+            case "CellSignalStrengthNr": return new int[]{jitter(-82, 3), -11, 14, -84, -12, 13};
             default: return new int[]{0, 0, 0, 0, 0, 0};
         }
     }
@@ -1200,7 +1524,7 @@ public class MuseMaskModule extends XposedModule {
                             {"mBandwidth", 20000},
                     });
             Object ssLte = constructSignal("android.telephony.CellSignalStrengthLte",
-                    new int[]{-65, rsrp, -10, 12, 12, 2});
+                    new int[]{-65, jitter(rsrp, 3), -10, 12, 12, 2});
             Object lte = makeCellInfo("android.telephony.CellInfoLte", idLte, ssLte, registered);
             out.add((CellInfo) lte);
         } catch (Throwable t) {
@@ -1273,57 +1597,6 @@ public class MuseMaskModule extends XposedModule {
         throw new NoSuchFieldException(name);
     }
 
-    // CellIdentity constructors vary across API levels; pick the widest declared
-    // constructor and fill arguments by type: Strings take mcc/mnc (or int mcc/mnc),
-    // the long takes nci, ints take the remaining values in order, int[] takes bands.
-    private Object constructCellIdentity(String className, Object[] strings,
-                                                long[] longs, int[] ints, int[] bands)
-            throws Throwable {
-        Class<?> cls = Class.forName(className);
-        java.lang.reflect.Constructor<?> best = null;
-        for (java.lang.reflect.Constructor<?> c : cls.getDeclaredConstructors()) {
-            boolean simple = true;
-            for (Class<?> t : c.getParameterTypes()) {
-                if (t != String.class && t != int.class && t != long.class
-                        && t != int[].class) {
-                    simple = false;
-                    break;
-                }
-            }
-            if (!simple) continue;
-            if (best == null || c.getParameterCount() > best.getParameterCount()) best = c;
-        }
-        if (best == null) throw new NoSuchMethodException(className);
-        Class<?>[] types = best.getParameterTypes();
-        Object[] args = new Object[types.length];
-        int si = 0, li = 0, ii = 0;
-        for (int i = 0; i < types.length; i++) {
-            if (types[i] == String.class) {
-                args[i] = strings[Math.min(si++, strings.length - 1)];
-            } else if (types[i] == long.class) {
-                args[i] = longs.length > 0 ? longs[Math.min(li++, longs.length - 1)] : 0L;
-            } else if (types[i] == int[].class) {
-                args[i] = bands;
-            } else if (types[i] == int.class) {
-                if (si == 0 && strings.length > 0 && ii == 0 && types.length > ints.length) {
-                    // int-mcc/mnc style constructor: first two ints are mcc/mnc
-                    args[i] = Integer.parseInt((String) strings[0]);
-                    si = 1;
-                } else if (si == 1 && strings.length > 1 && types.length > ints.length + 1
-                        && ii == 0) {
-                    args[i] = Integer.parseInt((String) strings[1]);
-                    si = 2;
-                } else {
-                    args[i] = ints[Math.min(ii++, ints.length - 1)];
-                }
-            } else {
-                args[i] = null;
-            }
-        }
-        best.setAccessible(true);
-        return best.newInstance(args);
-    }
-
     private static Object constructSignal(String className, int[] values) throws Throwable {
         Class<?> cls = Class.forName(className);
         java.lang.reflect.Constructor<?> best = null;
@@ -1352,38 +1625,4 @@ public class MuseMaskModule extends XposedModule {
         return ctor.newInstance(args);
     }
 
-    private static void callSetter(Object obj, String name, Class<?> type, Object arg) throws Throwable {
-        Method m = null;
-        try {
-            m = findMethod(obj.getClass(), name, type);
-        } catch (NoSuchMethodException e) {
-            // fall back to any single-arg method with an assignable parameter type
-            Class<?> c = obj.getClass();
-            while (c != null && m == null) {
-                for (Method cand : c.getDeclaredMethods()) {
-                    if (cand.getName().equals(name) && cand.getParameterCount() == 1
-                            && cand.getParameterTypes()[0].isAssignableFrom(arg.getClass())) {
-                        m = cand;
-                        break;
-                    }
-                }
-                c = c.getSuperclass();
-            }
-            if (m == null) throw e;
-        }
-        m.setAccessible(true);
-        m.invoke(obj, arg);
-    }
-
-    private static Method findMethod(Class<?> cls, String name, Class<?> type) throws Throwable {
-        Class<?> c = cls;
-        while (c != null) {
-            try {
-                return c.getDeclaredMethod(name, type);
-            } catch (NoSuchMethodException e) {
-                c = c.getSuperclass();
-            }
-        }
-        throw new NoSuchMethodException(name);
-    }
 }
