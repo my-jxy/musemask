@@ -1,0 +1,96 @@
+# Muse 伪装（com.an.musemask）— 构建与模拟器验证报告
+
+日期：2026-12-13
+状态：**模拟器双框架验证通过，未装真机，等用户点头。**
+
+## 是什么
+
+替代崩溃的 Opusetta、专为 Muse 应用写的 LSPosed 伪装模块。Java-only（避开 Opusetta 的 native JNI 坑），libxposed API 102，静态作用域只含 `com.facebook.aura`（外加测试包 `com.an.musemask.test`，真机上无此包、无害）。七项伪装各有独立开关（模块设置页 7 个开关，remote preferences 组 `musemask`，键 loc/tz/sim/vpn/device/wifi/cell，默认全开；关掉一项即完整透传原值）。每个 hook 独立 try/catch，单个失败不拖垮模块。
+
+## 固定伪装口径（一份「美国画像」档案，七项共用）
+
+- 定位：Whittier 33.965,-118.036，±约 55m 漂移，accuracy 5–15m，海拔约 38m，速度 0.2–1.0 m/s，方向随分钟缓变，竖直/速度/方向精度齐全；`isFromMockProvider/isMock=false`；GnssStatus 伪造 14 颗星（GPS/Galileo/GLONASS/北斗混合）。
+- 时区语言：America/Los_Angeles + en-US（TimeZone/ZoneId/Locale/LocaleList/ICU/Configuration/系统属性 persist.sys.timezone、ro.product.locale 等读取路径一致）。
+- SIM：AT&T，310410/us，ICCID 89014103211118510720、IMSI 310410123456789、IMEI 356938035643809、号码 +15625550147、SIM_STATE_READY、GSM、NR（networkType=20）；SubscriptionManager 列表伪造一条 AT&T 订阅。
+- VPN 痕迹：hasTransport(VPN)=false、NOT_VPN=true；NetworkInfo 类型改报；网卡枚举过滤 tun/wg/ppp/tap/utun/vpn 名（原生枚举为空时合成 lo+wlan0，避免空列表异常）；getLinkProperties 清洗（删 tun 路由、DNS 换 8.8.8.8/1.1.1.1、iface 名 tun→wlan0）；getAllNetworks 过滤 VPN 网络。
+- 机型：Pixel 9 Pro 美版整套字段（Build 15 字段反射改写，FINGERPRINT=`google/caiman/caiman:17/CP1A.260305.001/14567890:user/release-keys`，SECURITY_PATCH=2026-03-05、RELEASE=17、INCREMENTAL=14567890、Build.TIME=2026-03-05；SDK_INT 未改，指纹 17 段与真机 Android 17 对齐）；SystemProperties 的 ro.product.*/ro.build.* 同步；ANDROID_ID 按包名确定性派生、稳定不变；传感器 vendor/name 只替换含 Xiaomi 的字样，列表与类型保持真实；WebView 默认 UA 与 WebSettings 实际 UA 改写为 Pixel 9 Pro（保留真实 Chrome 版本号）。
+- Wi-Fi：SSID `"NETGEAR-5G"`、BSSID `3c:37:86:12:34:56`、RSSI -52、866Mbps、5180MHz；扫描列表伪造 4 条美式 SSID（NETGEAR-5G/xfinitywifi/ATT-WIFI-5G/HomeWiFi）；DhcpInfo 伪造 192.168.1.47 / 网关 192.168.1.1 / DNS 192.168.1.1+8.8.8.8。
+- 基站：AT&T LTE 主小区（310/410、tac 12345、ci 9876543、pci 210、earfcn 2050、band 4、rsrp -85）+ 2 个邻区 LTE（rsrp -95/-102）+ NR（nci 123456789、pci 310、nrarfcn 634080、band 77）；getCellLocation 返回 GsmCellLocation(12345,9876)；ServiceState 伪造（state=0、AT&T、310410）；SignalStrength 伪造；PhoneStateListener/TelephonyCallback 回调参数替换。
+
+## 构建结果
+
+- 源码正本：`~/workspace/musemask/`（app/ 模块、testapp/ 测试应用、verify*.sh 验证脚本、evidence/ 证据）。
+- 构建环境：本地构建机 JDK 21 + Android SDK（platform 35/37.2、build-tools 37.0.0）、Gradle 9.9.4 + AGP 9.3.1，compileSdk 37（libxposed 102 要求）、targetSdk 35。
+- 产物：`~/workspace/musemask/musemask.apk`（debug 签名，约 950KB）。2026-12-13 18:51 起多轮编译成功，最终版于 19:23 前完成。
+
+## 模拟器验证（证据在 `~/workspace/musemask/evidence/`）
+
+环境：本地构建机 AVD avd35（API 35 x86_64 google_apis）+ Magisk patched ramdisk。测试应用 `com.an.musemask.test` 读取全部信号并显示（另含 DummyVpnService 可真实建立 VPN 做对照）。
+
+### LSPosed 2.2.2 (7954) 环境
+
+- 基线对照（模块禁用时）：时区 Asia/Shanghai、SIM 310260 T-Mobile、机型 sdk_gphone64、定位为模拟器设定的北京坐标——证明伪装确由模块产生。
+- 启用后读数（result3.txt / result4.txt / result5.txt 及 shot-*.png）：定位 Whittier 漂移坐标（模拟器 geo fix 设北京 39.908,116.397 被覆盖）、mock=false、gnss=14、singleUpdate 同步伪造；时区/ZoneId=America/Los_Angeles、locale/configLocale=en_US；SIM 全套（含 subs=1 carrier=AT&T mcc=310 mnc=410）；机型 15 字段+VERSION；Wi-Fi 全套（dhcp ip=192.168.1.47 gw=192.168.1.1）；基站 cells=4（3 LTE+1 NR，字段完整）、cellLocation=[12345,9876]、serviceState=0 op=AT&T numeric=310410、signalLevel=4 cellDbm=-85。
+- VPN 专项（DummyVpnService 真实建立，dumpsys 显示 VPN CONNECTED、Transports: CELLULAR|VPN）：hasTransportVPN=false、hasCapNOT_VPN=true、activeNetInfo=MOBILE、interfaces=lo,wlan0（无 tun）、linkProps iface=wlan0 dns=[/8.8.8.8, /1.1.1.1] routes=0、allNetworks 过滤生效（shot-vpn5.png / shot-vpn5b.png / shot-final.png）。
+- WebView：webviewUA 与 webviewSettingsUA 均为 Pixel 9 Pro Build/CP1A.260305.001（settings UA 保留真实 Chrome/124.0.6367.219 版本号）。
+- 经验教训：直接改 LSPosed 的 modules_config.db 启用模块不生效（守护进程 WAL 覆盖），必须经 LSPosed 管理器 UI 打开 Enable 开关。
+
+### Vector 3120 环境（与真机同版本）
+
+同一模拟器禁用 LSPosed、装 Vector v2.2 (3120-7afa2b83) Release、重启后经 Vector CLI 启用模块（scope 含测试包），读数全部通过（shot-vector.png / shot-vector2.png）：定位 Whittier、时区语言、SIM 全套、机型、Wi-Fi、cells=4、VPN 痕迹、interfaces=lo,wlan0、WebView UA 改写、signalLevel=4。
+
+## 清单覆盖表（按评审清单逐项）
+
+| 口子 | 覆盖 | 说明 |
+|---|---|---|
+| 定位 getLastKnownLocation | 已覆盖 | 返回伪造 Whittier 漂移坐标，模拟器验证通过 |
+| 定位回调（requestLocationUpdates/singleUpdate/getCurrentLocation） | 已覆盖 | 包装 LocationListener/Consumer 替换坐标 |
+| FusedLocation（GMS） | 部分 | 反射 hook Task.getResult/addOnSuccessListener/LocationResult.extractResult；GMS 类不在目标进程时跳过。Fused 在 GMS 进程侧的原始计算不在本模块作用域内，目标进程读到的结果被替换 |
+| isFromMockProvider | 已覆盖 | isFromMockProvider/isMock 均返回 false，验证 mock=false |
+| 坐标漂移 | 已覆盖 | ±约 55m 漂移，不钉死单点 |
+| 速度/方向/海拔 | 已覆盖 | speed 0.2–1.0 m/s、bearing 缓变、alt 约 38m，精度字段齐全 |
+| 时区 TimeZone/ZoneId | 已覆盖 | 含 android.icu.util.TimeZone |
+| 语言 Locale/Configuration | 已覆盖 | Locale（含 Category 重载）、LocaleList、Resources.getConfiguration 后处理 |
+| 系统属性 locale/timezone | 已覆盖 | persist.sys.timezone、ro.product.locale、persist.sys.locale、ro.product.locale.language/country（tz 开关门控） |
+| SIM simOperator/运营商名/国家码 | 已覆盖 | 310410 / AT&T / us |
+| SubscriptionManager 列表 | 已覆盖 | 伪造一条 AT&T 订阅，验证 subs=1 |
+| ICCID/IMSI/IMEI | 已覆盖 | 自洽假值（AT&T 段），不漏真值 |
+| VPN TRANSPORT_VPN 标志 | 已覆盖 | hasTransport(VPN)=false、NOT_VPN=true，真实 VPN 建立状态下验证 |
+| NetworkInfo 类型 | 已覆盖 | VPN 类型改报 WIFI/MOBILE |
+| 路由和 DNS | 已覆盖 | getLinkProperties 删 tun 路由、DNS 换 8.8.8.8/1.1.1.1、iface 名清洗；getAllNetworks 过滤 VPN 网络 |
+| 网卡枚举 tun 接口 | 已覆盖 | getNetworkInterfaces 过滤 tun/wg/ppp/tap/utun/vpn 名，getByName/getByIndex 同步；原生枚举为空时合成 lo+wlan0 |
+| native 读 /proc/net/route | 未覆盖 | Java hook 盖不住 native 层文件读取，如实标注此限制 |
+| Build 全字段 | 已覆盖 | 15 字段反射改写 + VERSION 三项 + TIME |
+| ro.product/ro.build 属性 | 已覆盖 | SystemProperties 读取路径同步改写 |
+| ANDROID_ID | 已覆盖 | 按包名确定性派生、稳定不变（测试包读数 e7bade3ff4a46135） |
+| 传感器列表 | 部分 | 只替换 vendor/name 中含 Xiaomi 的字样，列表与类型保持真实（取舍：改列表易与实际能力矛盾） |
+| 屏幕参数 | 未覆盖（取舍） | 保持真实；Pixel 9 Pro 1344×2992 与小米 17 的 真机分辨率 不一致，如实记录差异，优先自洽 |
+| 系统特性 hasSystemFeature | 未覆盖（取舍） | 保持真实，改动易与实际能力矛盾 |
+| fingerprint/日期/补丁级别自洽 | 已覆盖 | 指纹 17 段、补丁 2026-03-05、Build.TIME 2026-03-05 互相配得上 |
+| Wi-Fi SSID/BSSID | 已覆盖 | NETGEAR-5G / 3c:37:86:12:34:56 |
+| Wi-Fi 扫描结果 | 已覆盖 | 伪造 4 条美式 SSID 列表 |
+| DhcpInfo 网关/IP | 已覆盖 | 192.168.1.47 / 192.168.1.1 / DNS 192.168.1.1+8.8.8.8 |
+| Wi-Fi 频率/信号/速率 | 已覆盖 | 5180MHz、-52dBm、866Mbps，均为合理值 |
+| 基站 CellInfo | 已覆盖 | LTE 主小区 + 2 邻区 + NR，字段完整，验证 cells=4 |
+| 基站 CellLocation | 已覆盖 | GsmCellLocation(12345,9876) |
+| ServiceState | 已覆盖 | state=0、AT&T、310410 |
+| 信号强度 | 已覆盖 | SignalStrength 伪造，验证 level=4、dbm=-85；回调参数替换 |
+| 邻区列表 | 已覆盖 | 2 个 LTE 邻区 + 1 个 NR，不空 |
+| 贯穿：同一档案 | 已覆盖 | Whittier / America/Los_Angeles / AT&T 310410 / NETGEAR-5G / en-US / Pixel 9 Pro 同讲一个地方、同一台机器 |
+| 贯穿：开关独立完整透传 | 已覆盖 | 7 个开关默认全开，关掉一项不装该组 hook、完整透传原值 |
+| 贯穿：WebView UA | 已覆盖 | getDefaultUserAgent 与 WebSettings 实际 UA 均改写为 Pixel 9 Pro（保留真实 Chrome 版本号） |
+| 贯穿：Client Hints | 部分 | WebView 网络层 UA/Client Hints 由 Chromium native 读系统属性生成；Java hook 覆盖 Java API 读取路径，native 发出的请求头不在覆盖内，如实标注 |
+
+## 已知限制汇总
+
+1. native 层读取（/proc/net/route、/proc/net/tcp、getifaddrs 等）Java hook 盖不住。
+2. WebView 的 native 网络请求头（UA/Client Hints）由 Chromium 生成，Java hook 只覆盖 Java API 读取路径。
+3. Fused 定位在 GMS 进程侧的原始计算不在作用域内；目标进程读到的 Fused 结果被替换，GMS 进程本身不受影响。
+4. 屏幕分辨率保持真实（真机分辨率），与 Pixel 9 Pro 的 1344×2992 不一致；传感器列表与系统特性保持真实（仅清洗 Xiaomi 字样）。这是按既定取舍优先自洽。
+5. 模拟器为 API 35，真机为 Android 17（API 37 级别行为）；CellIdentity 等构造已用「无参构造+反射写字段」方式做跨版本兼容，但真机上仍需实测一轮确认无回归。
+
+## 真机安装待办（等用户点头后执行）
+
+1. 装 `musemask.apk` 到手机，在 Vector 管理器启用，作用域勾 `com.facebook.aura`（主空间与 次级用户各一份）。
+2. 与 原定位模块 的分工：模块定位生效后，原定位模块 作用域里的 Muse 是否摘除由用户定，不擅自改手机配置。
+3. 装后用 Muse 实际读数复核七项（定位坐标、时区、SIM、VPN 痕迹、机型、Wi-Fi、基站），确认与模拟器一致。

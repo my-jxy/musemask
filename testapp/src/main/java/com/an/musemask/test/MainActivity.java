@@ -1,0 +1,343 @@
+package com.an.musemask.test;
+
+import android.Manifest;
+import android.app.Activity;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.location.Location;
+import android.location.LocationListener;
+import android.location.LocationManager;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.NetworkInfo;
+import android.net.VpnService;
+import android.os.Bundle;
+import android.os.Looper;
+import android.telephony.SubscriptionInfo;
+import android.telephony.SubscriptionManager;
+import android.telephony.TelephonyManager;
+import android.util.Log;
+import android.widget.Button;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+
+import java.time.ZoneId;
+import java.util.List;
+import java.util.Locale;
+import java.util.TimeZone;
+
+public class MainActivity extends Activity {
+
+    private static final String TAG = "MUSKTEST";
+    private TextView out;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        int pad = (int) (12 * getResources().getDisplayMetrics().density);
+        root.setPadding(pad, pad, pad, pad);
+
+        Button refresh = new Button(this);
+        refresh.setText("Refresh readings");
+        refresh.setOnClickListener(v -> collect());
+        root.addView(refresh);
+
+        Button vpn = new Button(this);
+        vpn.setText("Start dummy VPN");
+        vpn.setOnClickListener(v -> startVpn());
+        root.addView(vpn);
+
+        out = new TextView(this);
+        out.setTextSize(13);
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(out);
+        root.addView(scroll);
+        setContentView(root);
+
+        requestPermissions(new String[]{
+                Manifest.permission.ACCESS_FINE_LOCATION,
+                Manifest.permission.READ_PHONE_STATE
+        }, 1);
+        collect();
+        if (getIntent() != null && getIntent().getBooleanExtra("startvpn", false)) {
+            startVpn();
+        }
+    }
+
+    private void startVpn() {
+        Intent intent = VpnService.prepare(this);
+        if (intent != null) {
+            startActivityForResult(intent, 2);
+        } else {
+            onActivityResult(2, RESULT_OK, null);
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == 2 && resultCode == RESULT_OK) {
+            startService(new Intent(this, DummyVpnService.class));
+            out.postDelayed(this::collect, 1500);
+        }
+    }
+
+    private void collect() {
+        StringBuilder sb = new StringBuilder();
+        try {
+            LocationManager lm = (LocationManager) getSystemService(Context.LOCATION_SERVICE);
+            boolean granted = checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
+                    == PackageManager.PERMISSION_GRANTED;
+            sb.append("locPermission=").append(granted).append('\n');
+            if (granted) {
+                Location last = lm.getLastKnownLocation(LocationManager.GPS_PROVIDER);
+                sb.append("lastKnown=").append(fmtLoc(last)).append('\n');
+                lm.requestSingleUpdate(LocationManager.GPS_PROVIDER, new LocationListener() {
+                    @Override
+                    public void onLocationChanged(Location location) {
+                        String s = "singleUpdate=" + fmtLoc(location);
+                        Log.i(TAG, s);
+                        runOnUiThread(() -> out.append("\n" + s));
+                    }
+                }, Looper.getMainLooper());
+            }
+        } catch (Throwable t) {
+            sb.append("location error: ").append(t).append('\n');
+        }
+
+        sb.append("timeZone=").append(TimeZone.getDefault().getID()).append('\n');
+        sb.append("zoneId=").append(ZoneId.systemDefault()).append('\n');
+        sb.append("locale=").append(Locale.getDefault()).append('\n');
+
+        try {
+            TelephonyManager tm = (TelephonyManager) getSystemService(Context.TELEPHONY_SERVICE);
+            sb.append("simOperator=").append(tm.getSimOperator()).append('\n');
+            sb.append("simOperatorName=").append(tm.getSimOperatorName()).append('\n');
+            sb.append("simCountryIso=").append(tm.getSimCountryIso()).append('\n');
+            sb.append("networkOperator=").append(tm.getNetworkOperator()).append('\n');
+            sb.append("networkOperatorName=").append(tm.getNetworkOperatorName()).append('\n');
+            sb.append("networkCountryIso=").append(tm.getNetworkCountryIso()).append('\n');
+            sb.append("simState=").append(tm.getSimState()).append('\n');
+            sb.append("phoneType=").append(tm.getPhoneType()).append('\n');
+            sb.append("networkType=").append(tm.getNetworkType()).append('\n');
+            sb.append("dataNetworkType=").append(tm.getDataNetworkType()).append('\n');
+        } catch (Throwable t) {
+            sb.append("telephony error: ").append(t).append('\n');
+        }
+
+        try {
+            SubscriptionManager sm = (SubscriptionManager) getSystemService(Context.TELEPHONY_SUBSCRIPTION_SERVICE);
+            List<SubscriptionInfo> list = sm.getActiveSubscriptionInfoList();
+            sb.append("subs=").append(list == null ? "null" : list.size()).append('\n');
+            if (list != null) {
+                for (SubscriptionInfo info : list) {
+                    sb.append(" sub carrier=").append(info.getCarrierName())
+                            .append(" mcc=").append(info.getMccString())
+                            .append(" mnc=").append(info.getMncString())
+                            .append(" country=").append(info.getCountryIso())
+                            .append('\n');
+                }
+            }
+            sb.append("defaultSubId=").append(SubscriptionManager.getDefaultSubscriptionId()).append('\n');
+        } catch (Throwable t) {
+            sb.append("subscription error: ").append(t).append('\n');
+        }
+
+        sb.append("device.MODEL=").append(android.os.Build.MODEL).append('\n');
+        sb.append("device.BRAND=").append(android.os.Build.BRAND).append('\n');
+        sb.append("device.MANUFACTURER=").append(android.os.Build.MANUFACTURER).append('\n');
+        sb.append("device.DEVICE=").append(android.os.Build.DEVICE).append('\n');
+        sb.append("device.PRODUCT=").append(android.os.Build.PRODUCT).append('\n');
+        sb.append("device.FINGERPRINT=").append(android.os.Build.FINGERPRINT).append('\n');
+        sb.append("device.DISPLAY=").append(android.os.Build.DISPLAY).append('\n');
+
+        try {
+            android.net.wifi.WifiManager wm = (android.net.wifi.WifiManager) getSystemService(Context.WIFI_SERVICE);
+            android.net.wifi.WifiInfo wi = wm.getConnectionInfo();
+            if (wi != null) {
+                sb.append("wifi.SSID=").append(wi.getSSID()).append('\n');
+                sb.append("wifi.BSSID=").append(wi.getBSSID()).append('\n');
+                sb.append("wifi.RSSI=").append(wi.getRssi()).append('\n');
+                sb.append("wifi.linkSpeed=").append(wi.getLinkSpeed()).append('\n');
+                sb.append("wifi.frequency=").append(wi.getFrequency()).append('\n');
+            } else {
+                sb.append("wifi.info=null\n");
+            }
+            java.util.List<android.net.wifi.ScanResult> scans = wm.getScanResults();
+            sb.append("wifi.scanCount=").append(scans == null ? "null" : scans.size()).append('\n');
+            if (scans != null) {
+                for (android.net.wifi.ScanResult r : scans) {
+                    sb.append(" scan ").append(r.SSID).append(' ').append(r.BSSID)
+                            .append(' ').append(r.level).append('\n');
+                }
+            }
+        } catch (Throwable t) {
+            sb.append("wifi error: ").append(t).append('\n');
+        }
+
+        try {
+            TelephonyManager tm2 = (TelephonyManager) getSystemService(Context.TELEPHONY_SERVICE);
+            java.util.List<android.telephony.CellInfo> cells = tm2.getAllCellInfo();
+            sb.append("cells=").append(cells == null ? "null" : cells.size()).append('\n');
+            if (cells != null) {
+                for (android.telephony.CellInfo c : cells) {
+                    sb.append(" cell ").append(c.getClass().getSimpleName())
+                            .append(" registered=").append(c.isRegistered())
+                            .append(" identity=").append(c.getCellIdentity())
+                            .append(" signal=").append(c.getCellSignalStrength())
+                            .append('\n');
+                }
+            }
+            sb.append("cellLocation=").append(tm2.getCellLocation()).append('\n');
+        } catch (Throwable t) {
+            sb.append("cell error: ").append(t).append('\n');
+        }
+
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            Network active = cm.getActiveNetwork();
+            NetworkCapabilities caps = active != null ? cm.getNetworkCapabilities(active) : null;
+            if (caps != null) {
+                sb.append("hasTransportVPN=").append(caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)).append('\n');
+                sb.append("hasTransportWIFI=").append(caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)).append('\n');
+                sb.append("hasCapNOT_VPN=").append(caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)).append('\n');
+            } else {
+                sb.append("caps=null\n");
+            }
+            NetworkInfo ni = cm.getActiveNetworkInfo();
+            if (ni != null) {
+                sb.append("activeNetInfo type=").append(ni.getType())
+                        .append(" typeName=").append(ni.getTypeName()).append('\n');
+            } else {
+                sb.append("activeNetInfo=null\n");
+            }
+        } catch (Throwable t) {
+            sb.append("connectivity error: ").append(t).append('\n');
+        }
+
+        // ---- v1.1 extra signals ----
+        try {
+            TelephonyManager tm3 = (TelephonyManager) getSystemService(Context.TELEPHONY_SERVICE);
+            sb.append("androidId=").append(android.provider.Settings.Secure.getString(
+                    getContentResolver(), android.provider.Settings.Secure.ANDROID_ID)).append('\n');
+            sb.append("imei=").append(tm3.getImei()).append('\n');
+            sb.append("imsi=").append(tm3.getSubscriberId()).append('\n');
+            sb.append("iccid=").append(tm3.getSimSerialNumber()).append('\n');
+            sb.append("line1=").append(tm3.getLine1Number()).append('\n');
+            android.telephony.ServiceState ss = tm3.getServiceState();
+            sb.append("serviceState=").append(ss != null ? ss.getState() : -1)
+                    .append(" op=").append(ss != null ? ss.getOperatorAlphaLong() : "null")
+                    .append(" numeric=").append(ss != null ? ss.getOperatorNumeric() : "null")
+                    .append('\n');
+            android.telephony.SignalStrength sig = tm3.getSignalStrength();
+            sb.append("signalLevel=").append(sig != null ? sig.getLevel() : -1)
+                    .append(" cellDbm=").append(sig != null && !sig.getCellSignalStrengths().isEmpty() ? sig.getCellSignalStrengths().get(0).getDbm() : -1).append('\n');
+        } catch (Throwable t) {
+            sb.append("ids error: ").append(t).append('\n');
+        }
+
+        try {
+            android.net.wifi.WifiManager wm2 = (android.net.wifi.WifiManager)
+                    getSystemService(Context.WIFI_SERVICE);
+            android.net.DhcpInfo dhcp = wm2.getDhcpInfo();
+            sb.append("dhcp ip=").append(intToIp(dhcp.ipAddress))
+                    .append(" gw=").append(intToIp(dhcp.gateway))
+                    .append(" dns1=").append(intToIp(dhcp.dns1)).append('\n');
+        } catch (Throwable t) {
+            sb.append("dhcp error: ").append(t).append('\n');
+        }
+
+        try {
+            StringBuilder ifaces = new StringBuilder();
+            java.util.Enumeration<java.net.NetworkInterface> en =
+                    java.net.NetworkInterface.getNetworkInterfaces();
+            while (en.hasMoreElements()) {
+                ifaces.append(en.nextElement().getName()).append(',');
+            }
+            sb.append("interfaces=").append(ifaces).append('\n');
+        } catch (Throwable t) {
+            sb.append("interfaces error: ").append(t).append('\n');
+        }
+
+        try {
+            sb.append("webviewUA=").append(
+                    android.webkit.WebSettings.getDefaultUserAgent(this)).append('\n');
+            android.webkit.WebView wv = new android.webkit.WebView(this);
+            sb.append("webviewSettingsUA=").append(wv.getSettings().getUserAgentString())
+                    .append('\n');
+        } catch (Throwable t) {
+            sb.append("webview error: ").append(t).append('\n');
+        }
+
+        try {
+            sb.append("configLocale=").append(
+                    getResources().getConfiguration().getLocales().get(0)).append('\n');
+            sb.append("versionPatch=").append(android.os.Build.VERSION.SECURITY_PATCH)
+                    .append(" release=").append(android.os.Build.VERSION.RELEASE).append('\n');
+            android.hardware.SensorManager smgr = (android.hardware.SensorManager)
+                    getSystemService(SENSOR_SERVICE);
+            java.util.List<android.hardware.Sensor> sensors =
+                    smgr.getSensorList(android.hardware.Sensor.TYPE_ALL);
+            sb.append("sensors=").append(sensors.size()).append('\n');
+            for (int i = 0; i < Math.min(3, sensors.size()); i++) {
+                sb.append(" sensor ").append(sensors.get(i).getName())
+                        .append(" vendor=").append(sensors.get(i).getVendor()).append('\n');
+            }
+        } catch (Throwable t) {
+            sb.append("config error: ").append(t).append('\n');
+        }
+
+        try {
+            LocationManager lm2 = (LocationManager) getSystemService(Context.LOCATION_SERVICE);
+            Location last2 = lm2.getLastKnownLocation(LocationManager.GPS_PROVIDER);
+            if (last2 != null) {
+                sb.append("locExtras mock=").append(last2.isFromMockProvider())
+                        .append(" speed=").append(last2.getSpeed())
+                        .append(" alt=").append(last2.getAltitude())
+                        .append(" bearing=").append(last2.getBearing()).append('\n');
+            }
+            lm2.registerGnssStatusCallback(new android.location.GnssStatus.Callback() {
+                @Override
+                public void onSatelliteStatusChanged(android.location.GnssStatus status) {
+                    Log.i(TAG, "gnss satellites=" + status.getSatelliteCount());
+                }
+            }, new android.os.Handler(Looper.getMainLooper()));
+        } catch (Throwable t) {
+            sb.append("locExtras error: ").append(t).append('\n');
+        }
+
+        try {
+            ConnectivityManager cm2 = (ConnectivityManager)
+                    getSystemService(Context.CONNECTIVITY_SERVICE);
+            android.net.LinkProperties lp = cm2.getLinkProperties(cm2.getActiveNetwork());
+            if (lp != null) {
+                sb.append("linkProps iface=").append(lp.getInterfaceName())
+                        .append(" dns=").append(lp.getDnsServers())
+                        .append(" routes=").append(lp.getRoutes().size()).append('\n');
+            }
+            sb.append("allNetworks=").append(cm2.getAllNetworks().length).append('\n');
+        } catch (Throwable t) {
+            sb.append("linkProps error: ").append(t).append('\n');
+        }
+
+        String text = sb.toString();
+        Log.i(TAG, "\n" + text);
+        out.setText(text);
+    }
+
+    private String fmtLoc(Location l) {
+        if (l == null) return "null";
+        return l.getLatitude() + "," + l.getLongitude() + " acc=" + l.getAccuracy()
+                + " provider=" + l.getProvider();
+    }
+
+    private static String intToIp(int ip) {
+        return (ip & 0xff) + "." + ((ip >> 8) & 0xff) + "." + ((ip >> 16) & 0xff)
+                + "." + ((ip >> 24) & 0xff);
+    }
+}

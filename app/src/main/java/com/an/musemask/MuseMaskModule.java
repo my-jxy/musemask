@@ -1,0 +1,1389 @@
+package com.an.musemask;
+
+import android.content.SharedPreferences;
+import android.location.Location;
+import android.location.GnssStatus;
+import android.location.LocationListener;
+import android.location.LocationManager;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.NetworkInfo;
+import android.net.wifi.ScanResult;
+import android.net.wifi.WifiInfo;
+import android.net.wifi.WifiManager;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.SystemClock;
+import android.telephony.CellIdentityLte;
+import android.telephony.CellIdentityNr;
+import android.telephony.CellInfo;
+import android.telephony.CellInfoLte;
+import android.telephony.CellInfoNr;
+import android.telephony.CellSignalStrengthLte;
+import android.telephony.CellSignalStrengthNr;
+import android.telephony.SubscriptionInfo;
+import android.telephony.SubscriptionManager;
+import android.telephony.TelephonyManager;
+import android.telephony.gsm.GsmCellLocation;
+
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.time.ZoneId;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.TimeZone;
+import java.util.function.Consumer;
+
+import io.github.libxposed.api.XposedInterface;
+import io.github.libxposed.api.XposedModule;
+import io.github.libxposed.api.XposedModuleInterface;
+
+/**
+ * Muse 伪装模块 v1：定位 / 时区语言 / SIM / VPN 痕迹，全部 Java 层 hook。
+ * 固定口径：Whittier (33.965,-118.036)、America/Los_Angeles、AT&T 310410。
+ */
+public class MuseMaskModule extends XposedModule {
+
+    private static final String TARGET_AURA = "com.facebook.aura";
+    private static final String TARGET_TEST = "com.an.musemask.test";
+
+    private static final double BASE_LAT = 33.965;
+    private static final double BASE_LNG = -118.036;
+    private static final String TZ_ID = "America/Los_Angeles";
+    private static final String MCC_MNC = "310410";
+    private static final String CARRIER = "AT&T";
+    private static final String COUNTRY = "us";
+
+    private boolean cfgLoc = true;
+    private boolean cfgTz = true;
+    private boolean cfgSim = true;
+    private boolean cfgVpn = true;
+    private boolean cfgDevice = true;
+    private boolean cfgWifi = true;
+    private boolean cfgCell = true;
+
+    private void mlog(String msg) {
+        log(android.util.Log.INFO, "MuseMask", msg);
+    }
+
+    @Override
+    public void onPackageReady(XposedModuleInterface.PackageReadyParam param) {
+        String pkg = param.getPackageName();
+        if (!TARGET_AURA.equals(pkg) && !TARGET_TEST.equals(pkg)) {
+            return;
+        }
+        readConfig();
+        mlog("MuseMask active in " + pkg + " loc=" + cfgLoc + " tz=" + cfgTz
+                + " sim=" + cfgSim + " vpn=" + cfgVpn
+                + " device=" + cfgDevice + " wifi=" + cfgWifi + " cell=" + cfgCell);
+        if (cfgLoc) safe("location", this::hookLocation);
+        if (cfgTz) safe("timezone", this::hookTimeZoneLocale);
+        if (cfgSim) safe("sim", this::hookSim);
+        if (cfgVpn) safe("vpn", this::hookVpn);
+        if (cfgDevice) safe("device", this::hookDevice);
+        if (cfgWifi) safe("wifi", this::hookWifi);
+        if (cfgCell) safe("cell", this::hookCell);
+    }
+
+    private void readConfig() {
+        try {
+            SharedPreferences p = getRemotePreferences("musemask");
+            cfgLoc = p.getBoolean("loc", true);
+            cfgTz = p.getBoolean("tz", true);
+            cfgSim = p.getBoolean("sim", true);
+            cfgVpn = p.getBoolean("vpn", true);
+            cfgDevice = p.getBoolean("device", true);
+            cfgWifi = p.getBoolean("wifi", true);
+            cfgCell = p.getBoolean("cell", true);
+        } catch (Throwable t) {
+            mlog("MuseMask readConfig failed, defaults on: " + t);
+        }
+    }
+
+    private interface HookTask { void run() throws Throwable; }
+
+    private void safe(String name, HookTask task) {
+        try {
+            task.run();
+            mlog("MuseMask hook ok: " + name);
+        } catch (Throwable t) {
+            mlog("MuseMask hook failed: " + name + " -> " + t);
+        }
+    }
+
+    private void hookMethod(Method m, XposedInterface.Hooker hooker) throws Throwable {
+        hook(m).intercept(hooker);
+    }
+
+    private static Method find(Class<?> cls, String name, Class<?>... params) throws Throwable {
+        return cls.getDeclaredMethod(name, params);
+    }
+
+    // ---------------- 定位 ----------------
+
+    static Location fakeLocation(String provider) {
+        Location l = new Location(provider != null ? provider : LocationManager.GPS_PROVIDER);
+        double lat = BASE_LAT + (Math.random() - 0.5) * 0.001;
+        double lng = BASE_LNG + (Math.random() - 0.5) * 0.001;
+        l.setLatitude(lat);
+        l.setLongitude(lng);
+        l.setAccuracy(5f + (float) (Math.random() * 10f));
+        // plausible profile: Whittier elevation ~38 m, near-stationary with micro movement
+        l.setAltitude(38d + (Math.random() - 0.5) * 1.2);
+        l.setSpeed(0.2f + (float) (Math.random() * 0.8));
+        double bearing = (System.currentTimeMillis() / 60000.0 * 7.0) % 360.0;
+        l.setBearing((float) bearing);
+        try { l.setVerticalAccuracyMeters(3f + (float) (Math.random() * 3)); } catch (Throwable ignored) {}
+        try { l.setSpeedAccuracyMetersPerSecond(0.3f + (float) (Math.random() * 0.4)); } catch (Throwable ignored) {}
+        try { l.setBearingAccuracyDegrees(8f + (float) (Math.random() * 10)); } catch (Throwable ignored) {}
+        l.setTime(System.currentTimeMillis());
+        l.setElapsedRealtimeNanos(SystemClock.elapsedRealtimeNanos());
+        Bundle extras = new Bundle();
+        extras.putInt("satellites", 9);
+        l.setExtras(extras);
+        return l;
+    }
+
+    private LocationListener wrapListener(LocationListener orig) {
+        if (orig == null) return null;
+        return new LocationListener() {
+            @Override
+            public void onLocationChanged(Location location) {
+                orig.onLocationChanged(fakeLocation(location != null ? location.getProvider() : null));
+            }
+
+            @Override
+            public void onLocationChanged(List<Location> locations) {
+                List<Location> out = new ArrayList<>();
+                for (Location l : locations) out.add(fakeLocation(l != null ? l.getProvider() : null));
+                orig.onLocationChanged(out);
+            }
+
+            @Override
+            public void onProviderEnabled(String provider) { orig.onProviderEnabled(provider); }
+
+            @Override
+            public void onProviderDisabled(String provider) { orig.onProviderDisabled(provider); }
+
+            @Override
+            @Deprecated
+            public void onStatusChanged(String provider, int status, Bundle extras) {
+                orig.onStatusChanged(provider, status, extras);
+            }
+        };
+    }
+
+    private void hookLocation() throws Throwable {
+        // getLastKnownLocation(String) -> 伪造
+        hookMethod(find(LocationManager.class, "getLastKnownLocation", String.class),
+                chain -> fakeLocation((String) chain.getArgs().get(0)));
+
+        // 所有 requestLocationUpdates / requestSingleUpdate 重载：包装 LocationListener 参数
+        for (Method m : LocationManager.class.getDeclaredMethods()) {
+            String n = m.getName();
+            if (n.equals("requestLocationUpdates") || n.equals("requestSingleUpdate")) {
+                hookMethod(m, chain -> {
+                    List<Object> args = new ArrayList<>(chain.getArgs());
+                    for (int i = 0; i < args.size(); i++) {
+                        if (args.get(i) instanceof LocationListener) {
+                            args.set(i, wrapListener((LocationListener) args.get(i)));
+                        }
+                    }
+                    return chain.proceed(args.toArray());
+                });
+            } else if (n.equals("getCurrentLocation")) {
+                hookMethod(m, chain -> {
+                    List<Object> args = new ArrayList<>(chain.getArgs());
+                    for (int i = 0; i < args.size(); i++) {
+                        if (args.get(i) instanceof Consumer) {
+                            @SuppressWarnings("unchecked")
+                            Consumer<Location> orig = (Consumer<Location>) args.get(i);
+                            Consumer<Location> wrapped = loc -> orig.accept(
+                                    fakeLocation(loc != null ? loc.getProvider() : null));
+                            args.set(i, wrapped);
+                        }
+                    }
+                    return chain.proceed(args.toArray());
+                });
+            }
+        }
+        safe("location.mockFlags", () -> {
+            hookMethod(find(Location.class, "isFromMockProvider"), chain -> false);
+            try {
+                hookMethod(find(Location.class, "isMock"), chain -> false);
+            } catch (Throwable ignored) {}
+        });
+        safe("location.gnss", () -> {
+            for (Method m : LocationManager.class.getDeclaredMethods()) {
+                if (m.getName().equals("registerGnssStatusCallback")) {
+                    hookMethod(m, chain -> {
+                        List<Object> args = new ArrayList<>(chain.getArgs());
+                        for (int i = 0; i < args.size(); i++) {
+                            if (args.get(i) instanceof GnssStatus.Callback) {
+                                args.set(i, wrapGnssCallback((GnssStatus.Callback) args.get(i)));
+                            }
+                        }
+                        return chain.proceed(args.toArray());
+                    });
+                }
+            }
+        });
+        safe("location.fused", this::hookFused);
+    }
+
+    private GnssStatus.Callback wrapGnssCallback(GnssStatus.Callback orig) {
+        return new GnssStatus.Callback() {
+            @Override public void onStarted() { orig.onStarted(); }
+            @Override public void onStopped() { orig.onStopped(); }
+            @Override public void onFirstFix(int ttffMillis) { orig.onFirstFix(ttffMillis); }
+            @Override public void onSatelliteStatusChanged(GnssStatus status) {
+                GnssStatus fake = fakeGnssStatus();
+                orig.onSatelliteStatusChanged(fake != null ? fake : status);
+            }
+        };
+    }
+
+    private GnssStatus fakeGnssStatus() {
+        try {
+            Class<?> builderCls = Class.forName("android.location.GnssStatus$Builder");
+            Object builder = builderCls.getDeclaredConstructor().newInstance();
+            Method addSat = null;
+            for (Method m : builderCls.getDeclaredMethods()) {
+                if (m.getName().equals("addSatellite")) { addSat = m; break; }
+            }
+            if (addSat == null) return null;
+            addSat.setAccessible(true);
+            // constellation: 1=GPS, 3=GLONASS, 5=BEIDOU, 6=GALILEO
+            int[][] sats = {
+                    {1, 5, 38}, {1, 9, 34}, {1, 12, 41}, {1, 15, 29}, {1, 21, 36},
+                    {1, 25, 31}, {1, 29, 27}, {6, 11, 33}, {6, 19, 30}, {6, 24, 28},
+                    {3, 7, 26}, {3, 18, 24}, {5, 21, 22}, {1, 31, 25},
+            };
+            for (int i = 0; i < sats.length; i++) {
+                float cn0 = sats[i][2] + (float) ((Math.random() - 0.5) * 3);
+                float elevation = 18f + (i * 11) % 55;
+                float azimuth = (i * 47) % 360;
+                addSat.invoke(builder, sats[i][0], sats[i][1], cn0, elevation, azimuth,
+                        true, true, i < 9, true, 1575.42e6f, true, cn0 - 2f);
+            }
+            return (GnssStatus) builderCls.getMethod("build").invoke(builder);
+        } catch (Throwable t) {
+            mlog("MuseMask fakeGnssStatus failed: " + t);
+            return null;
+        }
+    }
+
+    // Fused location: GMS client classes run in the app process; intercept result delivery.
+    private void hookFused() throws Throwable {
+        Class<?> taskCls;
+        try {
+            taskCls = Class.forName("com.google.android.gms.tasks.Task");
+        } catch (ClassNotFoundException e) {
+            mlog("MuseMask fused: GMS classes absent in this process, skipped");
+            return;
+        }
+        safe("fused.taskGetResult", () -> {
+            hookMethod(taskCls.getMethod("getResult"), chain -> {
+                Object result = chain.proceed();
+                if (result instanceof Location) {
+                    return fakeLocation(((Location) result).getProvider());
+                }
+                return result;
+            });
+        });
+        safe("fused.taskListener", () -> {
+            Class<?> listenerCls = Class.forName("com.google.android.gms.tasks.OnSuccessListener");
+            for (Method m : taskCls.getDeclaredMethods()) {
+                if (m.getName().equals("addOnSuccessListener") && m.getParameterCount() >= 1
+                        && m.getParameterTypes()[m.getParameterCount() - 1] == listenerCls) {
+                    hookMethod(m, chain -> {
+                        List<Object> args = new ArrayList<>(chain.getArgs());
+                        int last = args.size() - 1;
+                        Object origListener = args.get(last);
+                        if (origListener != null) {
+                            Object wrapped = java.lang.reflect.Proxy.newProxyInstance(
+                                    listenerCls.getClassLoader(),
+                                    new Class<?>[]{listenerCls},
+                                    (proxy, method, margs) -> {
+                                        if (method.getName().equals("onSuccess") && margs != null
+                                                && margs.length == 1 && margs[0] instanceof Location) {
+                                            margs = new Object[]{fakeLocation(
+                                                    ((Location) margs[0]).getProvider())};
+                                        }
+                                        return method.invoke(origListener, margs);
+                                    });
+                            args.set(last, wrapped);
+                        }
+                        return chain.proceed(args.toArray());
+                    });
+                }
+            }
+        });
+        safe("fused.extractResult", () -> {
+            Class<?> resultCls = Class.forName("com.google.android.gms.location.LocationResult");
+            hookMethod(resultCls.getMethod("extractResult", android.content.Intent.class), chain -> {
+                Object result = chain.proceed();
+                if (result == null) return null;
+                try {
+                    return resultCls.getMethod("create", List.class)
+                            .invoke(null, List.of(fakeLocation(null)));
+                } catch (Throwable t) {
+                    return result;
+                }
+            });
+        });
+    }
+
+    // ---------------- 时区 / 语言 ----------------
+
+    private void hookTimeZoneLocale() throws Throwable {
+        hookMethod(find(TimeZone.class, "getDefault"),
+                chain -> TimeZone.getTimeZone(TZ_ID));
+        hookMethod(find(ZoneId.class, "systemDefault"),
+                chain -> ZoneId.of(TZ_ID));
+        hookMethod(find(Locale.class, "getDefault"),
+                chain -> Locale.US);
+        try {
+            hookMethod(find(Locale.class, "getDefault", Locale.Category.class),
+                    chain -> Locale.US);
+        } catch (Throwable ignored) {
+        }
+        safe("locale.localeList", () -> {
+            Class<?> localeListCls = Class.forName("android.os.LocaleList");
+            hookMethod(localeListCls.getMethod("getDefault"), chain -> {
+                try {
+                    return localeListCls.getMethod("forLanguageTags", String.class)
+                            .invoke(null, "en-US");
+                } catch (Throwable t) {
+                    return chain.proceed();
+                }
+            });
+        });
+        safe("timezone.icu", () -> {
+            Class<?> icuTzCls = Class.forName("android.icu.util.TimeZone");
+            hookMethod(icuTzCls.getMethod("getDefault"), chain -> {
+                try {
+                    return icuTzCls.getMethod("getTimeZone", String.class).invoke(null, TZ_ID);
+                } catch (Throwable t) {
+                    return chain.proceed();
+                }
+            });
+        });
+        safe("locale.configuration", () -> {
+            Class<?> resourcesCls = Class.forName("android.content.res.Resources");
+            hookMethod(resourcesCls.getMethod("getConfiguration"), chain -> {
+                Object config = chain.proceed();
+                if (config instanceof android.content.res.Configuration cfg) {
+                    try {
+                        cfg.setLocales(new android.os.LocaleList(Locale.US));
+                    } catch (Throwable ignored) {}
+                    try {
+                        Field localeField = android.content.res.Configuration.class
+                                .getDeclaredField("locale");
+                        localeField.setAccessible(true);
+                        localeField.set(cfg, Locale.US);
+                    } catch (Throwable ignored) {}
+                }
+                return config;
+            });
+        });
+    }
+
+    // ---------------- SIM / 运营商 ----------------
+
+    private void hookSim() throws Throwable {
+        for (Method m : TelephonyManager.class.getDeclaredMethods()) {
+            Object fixed;
+            switch (m.getName()) {
+                case "getSimOperator":
+                case "getNetworkOperator":
+                    fixed = MCC_MNC;
+                    break;
+                case "getSimOperatorName":
+                case "getNetworkOperatorName":
+                    fixed = CARRIER;
+                    break;
+                case "getSimCountryIso":
+                case "getNetworkCountryIso":
+                    fixed = COUNTRY;
+                    break;
+                case "getSimState":
+                    fixed = TelephonyManager.SIM_STATE_READY;
+                    break;
+                case "getPhoneType":
+                    fixed = TelephonyManager.PHONE_TYPE_GSM;
+                    break;
+                case "getNetworkType":
+                case "getDataNetworkType":
+                case "getVoiceNetworkType":
+                    fixed = TelephonyManager.NETWORK_TYPE_NR;
+                    break;
+                case "getIccId":
+                case "getSimSerialNumber":
+                    fixed = "89014103211118510720";
+                    break;
+                case "getSubscriberId":
+                    fixed = "310410123456789";
+                    break;
+                case "getLine1Number":
+                    fixed = "+15625550147";
+                    break;
+                case "getVoiceMailNumber":
+                case "getGroupIdLevel1":
+                case "getMeid":
+                    fixed = "";
+                    break;
+                case "getImei":
+                case "getDeviceId":
+                    fixed = "356938035643809";
+                    break;
+                default:
+                    continue;
+            }
+            final Object value = fixed;
+            safe("sim." + m.getName(), () -> hookMethod(m, chain -> value));
+        }
+
+        safe("sim.subscriptions", () -> {
+            hookMethod(find(SubscriptionManager.class, "getActiveSubscriptionInfoList"),
+                    chain -> fakeSubscriptions());
+            hookMethod(find(SubscriptionManager.class, "getActiveSubscriptionInfoCount"),
+                    chain -> 1);
+            hookMethod(find(SubscriptionManager.class, "getDefaultSubscriptionId"),
+                    chain -> 1);
+            hookMethod(find(SubscriptionManager.class, "getDefaultDataSubscriptionId"),
+                    chain -> 1);
+            hookMethod(find(SubscriptionManager.class, "getDefaultSmsSubscriptionId"),
+                    chain -> 1);
+            hookMethod(find(SubscriptionManager.class, "getDefaultVoiceSubscriptionId"),
+                    chain -> 1);
+        });
+    }
+
+    private List<SubscriptionInfo> fakeSubscriptions() {
+        List<SubscriptionInfo> out = new ArrayList<>();
+        try {
+            Class<?> builderCls = Class.forName("android.telephony.SubscriptionInfo$Builder");
+            Object builder = builderCls.getDeclaredConstructor().newInstance();
+            callBuilder(builderCls, builder, "setId", new Class<?>[]{int.class}, 1);
+            callBuilder(builderCls, builder, "setIccId", new Class<?>[]{String.class}, "89014103211118510720");
+            callBuilder(builderCls, builder, "setSimSlotIndex", new Class<?>[]{int.class}, 0);
+            callBuilder(builderCls, builder, "setDisplayName", new Class<?>[]{CharSequence.class}, CARRIER);
+            callBuilder(builderCls, builder, "setCarrierName", new Class<?>[]{CharSequence.class}, CARRIER);
+            callBuilder(builderCls, builder, "setNumber", new Class<?>[]{String.class}, "");
+            callBuilder(builderCls, builder, "setCountryIso", new Class<?>[]{String.class}, COUNTRY);
+            try {
+                callBuilder(builderCls, builder, "setMccString", new Class<?>[]{String.class}, "310");
+                callBuilder(builderCls, builder, "setMncString", new Class<?>[]{String.class}, "410");
+            } catch (NoSuchMethodException e) {
+                try {
+                    callBuilder(builderCls, builder, "setMcc", new Class<?>[]{String.class}, "310");
+                    callBuilder(builderCls, builder, "setMnc", new Class<?>[]{String.class}, "410");
+                } catch (NoSuchMethodException e2) {
+                    callBuilder(builderCls, builder, "setMcc", new Class<?>[]{int.class}, 310);
+                    callBuilder(builderCls, builder, "setMnc", new Class<?>[]{int.class}, 410);
+                }
+            }
+            Object info = builderCls.getMethod("build").invoke(builder);
+            out.add((SubscriptionInfo) info);
+        } catch (Throwable t) {
+            mlog("MuseMask fakeSubscriptions failed: " + t);
+        }
+        return out;
+    }
+
+    private static void callBuilder(Class<?> cls, Object obj, String name,
+                                    Class<?>[] types, Object... args) throws Throwable {
+        Method m = cls.getMethod(name, types);
+        m.invoke(obj, args);
+    }
+
+    // ---------------- VPN 痕迹 ----------------
+
+    private void hookVpn() throws Throwable {
+        hookMethod(find(NetworkCapabilities.class, "hasTransport", int.class), chain -> {
+            int transport = (Integer) chain.getArgs().get(0);
+            if (transport == NetworkCapabilities.TRANSPORT_VPN) return false;
+            return chain.proceed();
+        });
+        hookMethod(find(NetworkCapabilities.class, "hasCapability", int.class), chain -> {
+            int cap = (Integer) chain.getArgs().get(0);
+            if (cap == NetworkCapabilities.NET_CAPABILITY_NOT_VPN) return true;
+            return chain.proceed();
+        });
+        hookMethod(find(NetworkInfo.class, "getType"), chain -> {
+            Object r = chain.proceed();
+            if (r instanceof Integer && (Integer) r == ConnectivityManager.TYPE_VPN) {
+                return ConnectivityManager.TYPE_WIFI;
+            }
+            return r;
+        });
+        hookMethod(find(NetworkInfo.class, "getTypeName"), chain -> {
+            Object r = chain.proceed();
+            if ("VPN".equals(r)) return "WIFI";
+            return r;
+        });
+        safe("vpn.networkInterfaces", () -> {
+            Class<?> niCls = Class.forName("java.net.NetworkInterface");
+            hookMethod(niCls.getMethod("getNetworkInterfaces"), chain -> {
+                try {
+                    Object result = chain.proceed();
+                    if (result instanceof java.util.Enumeration<?> en) {
+                        List<Object> kept = new ArrayList<>();
+                        while (en.hasMoreElements()) {
+                            Object ni = en.nextElement();
+                            String name = (String) niCls.getMethod("getName").invoke(ni);
+                            if (!isVpnInterfaceName(name)) kept.add(ni);
+                        }
+                        return java.util.Collections.enumeration(kept);
+                    }
+                    // Native enumeration is empty on some environments; an empty
+                    // interface list looks anomalous, so synthesize lo + wlan0.
+                    return java.util.Collections.enumeration(synthesizeInterfaces(niCls));
+                } catch (Throwable t) {
+                    mlog("MuseMask vpn.networkInterfaces filter failed: " + t);
+                    return java.util.Collections.enumeration(new ArrayList<>());
+                }
+            });
+            hookMethod(niCls.getMethod("getByName", String.class), chain -> {
+                String name = (String) chain.getArgs().get(0);
+                if (isVpnInterfaceName(name)) return null;
+                return chain.proceed();
+            });
+            hookMethod(niCls.getMethod("getByIndex", int.class), chain -> {
+                Object result = chain.proceed();
+                if (result != null) {
+                    String name = (String) niCls.getMethod("getName").invoke(result);
+                    if (isVpnInterfaceName(name)) return null;
+                }
+                return result;
+            });
+        });
+        safe("vpn.linkProperties", () -> {
+            hookMethod(find(ConnectivityManager.class, "getLinkProperties", Network.class),
+                    chain -> {
+                        Object lp = chain.proceed();
+                        sanitizeLinkProperties(lp);
+                        return lp;
+                    });
+        });
+        safe("vpn.allNetworks", () -> {
+            hookMethod(find(ConnectivityManager.class, "getAllNetworks"), chain -> {
+                Object result = chain.proceed();
+                if (result instanceof Network[] networks) {
+                    ConnectivityManager cm = (ConnectivityManager) chain.getThisObject();
+                    List<Network> kept = new ArrayList<>();
+                    for (Network n : networks) {
+                        if (!isVpnNetwork(cm, n)) kept.add(n);
+                    }
+                    return kept.toArray(new Network[0]);
+                }
+                return result;
+            });
+        });
+    }
+
+    private static List<Object> synthesizeInterfaces(Class<?> niCls) throws Throwable {
+        List<Object> out = new ArrayList<>();
+        out.add(makeInterface(niCls, "lo", 1, "127.0.0.1", 8, null));
+        out.add(makeInterface(niCls, "wlan0", 3, "192.168.1.47", 24, "192.168.1.255"));
+        return out;
+    }
+
+    private static Object makeInterface(Class<?> niCls, String name, int index,
+                                        String ip, int prefix, String broadcast) throws Throwable {
+        // libcore's NetworkInterface constructor signature varies; allocate
+        // without a constructor and set the fields getName/getInetAddresses use.
+        Class<?> unsafeCls = Class.forName("sun.misc.Unsafe");
+        Field theUnsafe = unsafeCls.getDeclaredField("theUnsafe");
+        theUnsafe.setAccessible(true);
+        Object unsafe = theUnsafe.get(null);
+        Object ni = unsafeCls.getMethod("allocateInstance", Class.class).invoke(unsafe, niCls);
+        setFieldDeepQuiet(ni, "name", name);
+        setFieldDeepQuiet(ni, "index", index);
+        Class<?> iaCls = Class.forName("java.net.InterfaceAddress");
+        Object ia = unsafeCls.getMethod("allocateInstance", Class.class).invoke(unsafe, iaCls);
+        setFieldDeepQuiet(ia, "address", java.net.InetAddress.getByName(ip));
+        setFieldDeepQuiet(ia, "networkPrefixLength", (short) prefix);
+        if (broadcast != null) {
+            setFieldDeepQuiet(ia, "broadcast", java.net.InetAddress.getByName(broadcast));
+        }
+        Object addrs = java.lang.reflect.Array.newInstance(iaCls, 1);
+        java.lang.reflect.Array.set(addrs, 0, ia);
+        setFieldDeepQuiet(ni, "addrs", addrs);
+        setFieldDeepQuiet(ni, "children", new ArrayList<>());
+        setFieldDeepQuiet(ni, "bindings",
+                new java.net.InetAddress[]{java.net.InetAddress.getByName(ip)});
+        return ni;
+    }
+
+    private static boolean isVpnInterfaceName(String name) {
+        if (name == null) return false;
+        String n = name.toLowerCase(Locale.US);
+        return n.startsWith("tun") || n.startsWith("wg") || n.startsWith("ppp")
+                || n.startsWith("tap") || n.startsWith("utun") || n.contains("vpn");
+    }
+
+    private boolean isVpnNetwork(ConnectivityManager cm, Network network) {
+        try {
+            Object caps = ConnectivityManager.class
+                    .getMethod("getNetworkCapabilities", Network.class).invoke(cm, network);
+            if (caps == null) return false;
+            Field f = caps.getClass().getDeclaredField("mTransportTypes");
+            f.setAccessible(true);
+            int[] types = (int[]) f.get(caps);
+            if (types != null) {
+                for (int t : types) {
+                    if (t == NetworkCapabilities.TRANSPORT_VPN) return true;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    private void sanitizeLinkProperties(Object lp) {
+        if (lp == null) return;
+        try {
+            Field routesField = lp.getClass().getDeclaredField("mRoutes");
+            routesField.setAccessible(true);
+            List<?> routes = (List<?>) routesField.get(lp);
+            if (routes != null) {
+                List<Object> kept = new ArrayList<>();
+                for (Object route : routes) {
+                    String iface = null;
+                    try {
+                        iface = (String) route.getClass().getMethod("getInterface").invoke(route);
+                    } catch (Throwable ignored) {}
+                    if (!isVpnInterfaceName(iface)) kept.add(route);
+                }
+                routesField.set(lp, kept);
+            }
+        } catch (Throwable t) {
+            mlog("MuseMask sanitize routes failed: " + t);
+        }
+        try {
+            Field dnsField = lp.getClass().getDeclaredField("mDnses");
+            dnsField.setAccessible(true);
+            List<java.net.InetAddress> dns = new ArrayList<>();
+            dns.add(java.net.InetAddress.getByName("8.8.8.8"));
+            dns.add(java.net.InetAddress.getByName("1.1.1.1"));
+            dnsField.set(lp, dns);
+        } catch (Throwable t) {
+            mlog("MuseMask sanitize dns failed: " + t);
+        }
+        try {
+            Field ifaceField = lp.getClass().getDeclaredField("mIfaceName");
+            ifaceField.setAccessible(true);
+            String iface = (String) ifaceField.get(lp);
+            if (isVpnInterfaceName(iface)) ifaceField.set(lp, "wlan0");
+        } catch (Throwable ignored) {}
+    }
+
+    // ---------------- 机型（Pixel 9 Pro 美版） ----------------
+
+    private static final String[][] DEVICE_FIELDS = {
+            {"MODEL", "Pixel 9 Pro"},
+            {"BRAND", "google"},
+            {"MANUFACTURER", "Google"},
+            {"DEVICE", "caiman"},
+            {"PRODUCT", "caiman"},
+            {"BOARD", "caiman"},
+            {"HARDWARE", "caiman"},
+            {"FINGERPRINT", "google/caiman/caiman:17/CP1A.260305.001/14567890:user/release-keys"},
+            {"DISPLAY", "CP1A.260305.001"},
+            {"ID", "CP1A.260305.001"},
+            {"TYPE", "user"},
+            {"TAGS", "release-keys"},
+            {"BOOTLOADER", "ripcurrent-17.0-14567890"},
+            {"HOST", "abfarm-release-rbe-64-0001"},
+            {"USER", "android-build"},
+    };
+
+    private void hookDevice() throws Throwable {
+        int ok = 0;
+        for (String[] kv : DEVICE_FIELDS) {
+            try {
+                Field f = Build.class.getDeclaredField(kv[0]);
+                f.setAccessible(true);
+                f.set(null, kv[1]);
+                ok++;
+            } catch (Throwable t) {
+                mlog("MuseMask device field " + kv[0] + " failed: " + t);
+            }
+        }
+        mlog("MuseMask device fields set: " + ok + "/" + DEVICE_FIELDS.length);
+        safe("device.sysprops", this::hookSystemProperties);
+        safe("device.version", () -> {
+            setStaticField(Build.VERSION.class, "SECURITY_PATCH", "2026-03-05");
+            setStaticField(Build.VERSION.class, "RELEASE", "17");
+            setStaticField(Build.VERSION.class, "INCREMENTAL", "14567890");
+            setStaticField(Build.VERSION.class, "CODENAME", "REL");
+            try {
+                Field timeField = Build.class.getDeclaredField("TIME");
+                timeField.setAccessible(true);
+                timeField.setLong(null, 1772668800000L); // 2026-03-05T00:00:00Z
+            } catch (Throwable t) {
+                mlog("MuseMask device TIME failed: " + t);
+            }
+        });
+        safe("device.androidId", () -> {
+            Class<?> secureCls = Class.forName("android.provider.Settings$Secure");
+            for (Method m : secureCls.getDeclaredMethods()) {
+                if (m.getName().equals("getString") && m.getParameterCount() == 2
+                        && m.getParameterTypes()[1] == String.class) {
+                    hookMethod(m, chain -> {
+                        String key = (String) chain.getArgs().get(1);
+                        if ("android_id".equals(key)) {
+                            return fakeAndroidId(currentPackageName());
+                        }
+                        return chain.proceed();
+                    });
+                }
+            }
+        });
+        safe("device.sensors", () -> {
+            Class<?> sensorCls = Class.forName("android.hardware.Sensor");
+            hookMethod(sensorCls.getMethod("getVendor"), chain -> {
+                Object r = chain.proceed();
+                if (r instanceof String s && s.toLowerCase(Locale.US).contains("xiaomi")) {
+                    return "Google";
+                }
+                return r;
+            });
+            hookMethod(sensorCls.getMethod("getName"), chain -> {
+                Object r = chain.proceed();
+                if (r instanceof String s) {
+                    return s.replace("Xiaomi", "Google").replace("xiaomi", "google");
+                }
+                return r;
+            });
+        });
+        safe("device.webviewUa", () -> {
+            Class<?> webSettingsCls = Class.forName("android.webkit.WebSettings");
+            hookMethod(webSettingsCls.getMethod("getDefaultUserAgent",
+                    android.content.Context.class), chain -> PIXEL_UA);
+            // getUserAgentString is abstract on WebSettings; hook the concrete
+            // implementation class returned by WebView.getSettings() instead.
+            Class<?> webViewCls = Class.forName("android.webkit.WebView");
+            hookMethod(webViewCls.getMethod("getSettings"), chain -> {
+                Object settings = chain.proceed();
+                if (settings != null) hookSettingsClass(settings.getClass());
+                return settings;
+            });
+        });
+    }
+
+    private final java.util.Set<Class<?>> hookedSettingsClasses =
+            java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<>());
+
+    private void hookSettingsClass(Class<?> cls) {
+        if (!hookedSettingsClasses.add(cls)) return;
+        try {
+            Method m = cls.getMethod("getUserAgentString");
+            if (java.lang.reflect.Modifier.isAbstract(m.getModifiers())) return;
+            hookMethod(m, chain -> {
+                Object r = chain.proceed();
+                if (r instanceof String ua) return rewriteUa(ua);
+                return r;
+            });
+            mlog("MuseMask hook ok: device.webviewUa.settings " + cls.getName());
+        } catch (Throwable t) {
+            mlog("MuseMask hook failed: device.webviewUa.settings " + cls.getName() + ": " + t);
+        }
+    }
+
+    private static final String PIXEL_UA =
+            "Mozilla/5.0 (Linux; Android 17; Pixel 9 Pro Build/CP1A.260305.001; wv) "
+                    + "AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 "
+                    + "Chrome/131.0.6778.39 Mobile Safari/537.36";
+
+    private static String rewriteUa(String ua) {
+        // keep the real Chrome version, swap the device segment for the Pixel 9 Pro one
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("Chrome/([0-9.]+)").matcher(ua);
+        String chrome = m.find() ? m.group(1) : "131.0.6778.39";
+        return "Mozilla/5.0 (Linux; Android 17; Pixel 9 Pro Build/CP1A.260305.001; wv) "
+                + "AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 "
+                + "Chrome/" + chrome + " Mobile Safari/537.36";
+    }
+
+    private static void setStaticField(Class<?> cls, String name, Object value) {
+        try {
+            Field f = cls.getDeclaredField(name);
+            f.setAccessible(true);
+            f.set(null, value);
+        } catch (Throwable ignored) {}
+    }
+
+    private String currentPackageName() {
+        try {
+            Object app = Class.forName("android.app.ActivityThread")
+                    .getMethod("currentApplication").invoke(null);
+            if (app instanceof android.content.Context ctx) return ctx.getPackageName();
+        } catch (Throwable ignored) {}
+        return "com.facebook.aura";
+    }
+
+    private static String fakeAndroidId(String pkg) {
+        long h = pkg.hashCode() & 0xffffffffL;
+        long v = (h * 0x9E3779B97F4A7C15L) ^ 0x4d7573654d61736bL;
+        return String.format(Locale.US, "%016x", v);
+    }
+
+    private void hookSystemProperties() throws Throwable {
+        Class<?> sp = Class.forName("android.os.SystemProperties");
+        java.util.Map<String, String> map = new java.util.HashMap<>();
+        map.put("ro.product.model", "Pixel 9 Pro");
+        map.put("ro.product.brand", "google");
+        map.put("ro.product.manufacturer", "Google");
+        map.put("ro.product.device", "caiman");
+        map.put("ro.product.name", "caiman");
+        map.put("ro.product.board", "caiman");
+        map.put("ro.hardware", "caiman");
+        map.put("ro.build.fingerprint",
+                "google/caiman/caiman:17/CP1A.260305.001/14567890:user/release-keys");
+        map.put("ro.build.display.id", "CP1A.260305.001");
+        map.put("ro.build.id", "CP1A.260305.001");
+        map.put("ro.build.type", "user");
+        map.put("ro.build.tags", "release-keys");
+        map.put("ro.bootloader", "ripcurrent-17.0-14567890");
+        map.put("ro.build.version.security_patch", "2026-03-05");
+        map.put("ro.build.version.release", "17");
+        map.put("ro.build.version.incremental", "14567890");
+        map.put("ro.build.date.utc", "1772668800");
+        if (cfgTz) {
+            map.put("persist.sys.timezone", TZ_ID);
+            map.put("ro.product.locale", "en-US");
+            map.put("persist.sys.locale", "en-US");
+            map.put("ro.product.locale.language", "en");
+            map.put("ro.product.locale.country", "US");
+        }
+        for (Method m : sp.getDeclaredMethods()) {
+            if (m.getName().equals("get") && m.getParameterCount() >= 1
+                    && m.getParameterTypes()[0] == String.class
+                    && m.getReturnType() == String.class) {
+                hookMethod(m, chain -> {
+                    String key = (String) chain.getArgs().get(0);
+                    String v = map.get(key);
+                    return v != null ? v : chain.proceed();
+                });
+            }
+        }
+    }
+
+    // ---------------- Wi-Fi ----------------
+
+    private static final String WIFI_SSID = "NETGEAR-5G";
+    private static final String WIFI_BSSID = "3c:37:86:12:34:56";
+
+    private void hookWifi() throws Throwable {
+        safe("wifi.info", () -> {
+            hookMethod(find(WifiInfo.class, "getSSID"), chain -> "\"" + WIFI_SSID + "\"");
+            hookMethod(find(WifiInfo.class, "getBSSID"), chain -> WIFI_BSSID);
+            hookMethod(find(WifiInfo.class, "getRssi"), chain -> -52);
+            hookMethod(find(WifiInfo.class, "getLinkSpeed"), chain -> 866);
+            hookMethod(find(WifiInfo.class, "getFrequency"), chain -> 5180);
+            hookMethod(find(WifiInfo.class, "getNetworkId"), chain -> 1);
+            hookMethod(find(WifiInfo.class, "getMacAddress"), chain -> "02:00:00:00:00:00");
+            hookMethod(find(WifiInfo.class, "getIpAddress"), chain -> 0x0101A8C0); // 192.168.1.1 LE
+        });
+        safe("wifi.scan", () -> {
+            hookMethod(find(WifiManager.class, "getScanResults"), chain -> fakeScanResults());
+            hookMethod(find(WifiManager.class, "isWifiEnabled"), chain -> true);
+        });
+        safe("wifi.dhcp", () -> {
+            hookMethod(find(WifiManager.class, "getDhcpInfo"), chain -> {
+                android.net.DhcpInfo d = new android.net.DhcpInfo();
+                d.ipAddress = 0x2F01A8C0;      // 192.168.1.47 (LE)
+                d.gateway = 0x0101A8C0;        // 192.168.1.1
+                d.netmask = 0x00FFFFFF;        // 255.255.255.0
+                d.dns1 = 0x0101A8C0;           // 192.168.1.1
+                d.dns2 = 0x08080808;           // 8.8.8.8
+                d.serverAddress = 0x0101A8C0;  // 192.168.1.1
+                d.leaseDuration = 86400;
+                return d;
+            });
+        });
+    }
+
+    private List<ScanResult> fakeScanResults() {
+        List<ScanResult> out = new ArrayList<>();
+        out.add(makeScan(WIFI_SSID, WIFI_BSSID, -52, 5180));
+        out.add(makeScan("xfinitywifi", "5c:35:3b:aa:10:22", -71, 2437));
+        out.add(makeScan("ATT-WIFI-5G", "a4:2b:b0:77:9c:01", -78, 5240));
+        out.add(makeScan("HomeWiFi", "8c:3b:ad:55:20:9e", -84, 2412));
+        return out;
+    }
+
+    private ScanResult makeScan(String ssid, String bssid, int level, int freq) {
+        ScanResult r = new ScanResult();
+        r.SSID = ssid;
+        r.BSSID = bssid;
+        r.level = level;
+        r.frequency = freq;
+        r.capabilities = "[WPA2-PSK-CCMP][RSN-PSK-CCMP][ESS]";
+        r.timestamp = SystemClock.elapsedRealtimeNanos() / 1000;
+        return r;
+    }
+
+    // ---------------- 基站 ----------------
+
+    private void hookCell() throws Throwable {
+        hookMethod(find(TelephonyManager.class, "getAllCellInfo"), chain -> fakeCellInfo());
+        safe("cell.location", () -> {
+            hookMethod(find(TelephonyManager.class, "getCellLocation"), chain -> {
+                GsmCellLocation loc = new GsmCellLocation();
+                loc.setLacAndCid(12345, 9876);
+                return loc;
+            });
+        });
+        safe("cell.requestUpdate", () -> {
+            for (Method m : TelephonyManager.class.getDeclaredMethods()) {
+                if (m.getName().equals("requestCellInfoUpdate")) {
+                    hookMethod(m, chain -> {
+                        // args: (Executor, CellInfoCallback)
+                        Object executor = chain.getArgs().get(0);
+                        Object callback = chain.getArgs().get(1);
+                        try {
+                            Method onInfo = callback.getClass().getMethod("onCellInfo", List.class);
+                            Runnable r = () -> {
+                                try {
+                                    onInfo.invoke(callback, fakeCellInfo());
+                                } catch (Throwable t) {
+                                    mlog("MuseMask cell callback failed: " + t);
+                                }
+                            };
+                            if (executor instanceof java.util.concurrent.Executor) {
+                                ((java.util.concurrent.Executor) executor).execute(r);
+                            } else {
+                                r.run();
+                            }
+                        } catch (Throwable t) {
+                            mlog("MuseMask cell requestUpdate failed: " + t);
+                            return chain.proceed();
+                        }
+                        return null;
+                    });
+                }
+            }
+        });
+        safe("cell.serviceState", () -> {
+            hookMethod(find(TelephonyManager.class, "getServiceState"),
+                    chain -> fakeServiceState());
+        });
+        safe("cell.signalStrength", () -> {
+            hookMethod(find(TelephonyManager.class, "getSignalStrength"),
+                    chain -> fakeSignalStrength());
+        });
+        safe("cell.phoneStateListener", () -> {
+            for (Method m : TelephonyManager.class.getDeclaredMethods()) {
+                if (m.getName().equals("listen") && m.getParameterCount() >= 1
+                        && m.getParameterTypes()[0].getName()
+                                .equals("android.telephony.PhoneStateListener")) {
+                    hookMethod(m, chain -> {
+                        List<Object> args = new ArrayList<>(chain.getArgs());
+                        Object orig = args.get(0);
+                        if (orig != null) args.set(0, wrapPhoneStateListener(orig));
+                        return chain.proceed(args.toArray());
+                    });
+                }
+            }
+        });
+        safe("cell.telephonyCallback", () -> {
+            for (Method m : TelephonyManager.class.getDeclaredMethods()) {
+                if (m.getName().equals("registerTelephonyCallback")) {
+                    hookMethod(m, chain -> {
+                        for (Object arg : chain.getArgs()) {
+                            if (arg != null && arg.getClass().getName()
+                                    .startsWith("android.telephony.TelephonyCallback")
+                                    || (arg != null && isTelephonyCallback(arg))) {
+                                hookCallbackClass(arg.getClass());
+                            }
+                        }
+                        return chain.proceed();
+                    });
+                }
+            }
+        });
+    }
+
+    private boolean isTelephonyCallback(Object obj) {
+        Class<?> c = obj.getClass();
+        while (c != null) {
+            if (c.getName().equals("android.telephony.TelephonyCallback")) return true;
+            c = c.getSuperclass();
+        }
+        return false;
+    }
+
+    private final java.util.Set<Class<?>> hookedCallbackClasses =
+            java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<>());
+
+    private void hookCallbackClass(Class<?> cls) {
+        if (!hookedCallbackClasses.add(cls)) return;
+        try {
+            Method onCell = cls.getMethod("onCellInfoChanged", List.class);
+            hookMethod(onCell, chain -> {
+                List<Object> args = new ArrayList<>(chain.getArgs());
+                args.set(0, fakeCellInfo());
+                return chain.proceed(args.toArray());
+            });
+            mlog("MuseMask hook ok: cell.callback.onCellInfoChanged " + cls.getName());
+        } catch (Throwable ignored) {}
+        try {
+            Class<?> ssCls = Class.forName("android.telephony.SignalStrength");
+            Method onSignal = cls.getMethod("onSignalStrengthsChanged", ssCls);
+            hookMethod(onSignal, chain -> {
+                List<Object> args = new ArrayList<>(chain.getArgs());
+                Object fake = fakeSignalStrength();
+                if (fake != null) args.set(0, fake);
+                return chain.proceed(args.toArray());
+            });
+            mlog("MuseMask hook ok: cell.callback.onSignalStrengthsChanged " + cls.getName());
+        } catch (Throwable ignored) {}
+        try {
+            Class<?> stateCls = Class.forName("android.telephony.ServiceState");
+            Method onState = cls.getMethod("onServiceStateChanged", stateCls);
+            hookMethod(onState, chain -> {
+                List<Object> args = new ArrayList<>(chain.getArgs());
+                Object fake = fakeServiceState();
+                if (fake != null) args.set(0, fake);
+                return chain.proceed(args.toArray());
+            });
+            mlog("MuseMask hook ok: cell.callback.onServiceStateChanged " + cls.getName());
+        } catch (Throwable ignored) {}
+    }
+
+    private Object wrapPhoneStateListener(Object orig) {
+        try {
+            Class<?> pslCls = Class.forName("android.telephony.PhoneStateListener");
+            Class<?> ssCls = Class.forName("android.telephony.SignalStrength");
+            Class<?> stateCls = Class.forName("android.telephony.ServiceState");
+            // hook the concrete listener class methods (app subclass overrides)
+            hookCallbackClass(orig.getClass());
+            return orig;
+        } catch (Throwable t) {
+            mlog("MuseMask wrapPhoneStateListener failed: " + t);
+            return orig;
+        }
+    }
+
+    private Object fakeServiceState() {
+        try {
+            Class<?> ssCls = Class.forName("android.telephony.ServiceState");
+            Object state = ssCls.getDeclaredConstructor().newInstance();
+            try {
+                ssCls.getMethod("setState", int.class).invoke(state, 0); // STATE_IN_SERVICE
+            } catch (Throwable ignored) {}
+            try {
+                ssCls.getMethod("setOperatorName", String.class, String.class, String.class)
+                        .invoke(state, CARRIER, CARRIER, MCC_MNC);
+            } catch (Throwable ignored) {}
+            try {
+                ssCls.getMethod("setRoaming", boolean.class).invoke(state, false);
+            } catch (Throwable ignored) {}
+            return state;
+        } catch (Throwable t) {
+            mlog("MuseMask fakeServiceState failed: " + t);
+            return null;
+        }
+    }
+
+    private Object fakeSignalStrength() {
+        try {
+            Class<?> ssCls = Class.forName("android.telephony.SignalStrength");
+            // Preferred: constructor taking CellSignalStrength* objects or a List of them;
+            // fill each with a constructed instance so framework getLevel() never NPEs.
+            for (java.lang.reflect.Constructor<?> c : ssCls.getDeclaredConstructors()) {
+                Class<?>[] types = c.getParameterTypes();
+                if (types.length == 0) continue;
+                boolean ok = true;
+                for (Class<?> t : types) {
+                    if (!t.getName().startsWith("android.telephony.CellSignalStrength")
+                            && t != List.class && t != int.class) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (!ok) continue;
+                Object[] args = new Object[types.length];
+                int[] intValues = {20, 0, -75, -90, -75, -90, 8, 44, -85, -10, 12, 12};
+                int ii = 0;
+                for (int i = 0; i < types.length; i++) {
+                    if (types[i] == List.class) {
+                        List<Object> list = new ArrayList<>();
+                        list.add(constructSignal("android.telephony.CellSignalStrengthLte",
+                                signalValuesFor(CellSignalStrengthLte.class)));
+                        list.add(constructSignal("android.telephony.CellSignalStrengthNr",
+                                signalValuesFor(CellSignalStrengthNr.class)));
+                        list.add(constructSignal("android.telephony.CellSignalStrengthGsm",
+                                new int[]{20, 0}));
+                        args[i] = list;
+                    } else if (types[i] == int.class) {
+                        args[i] = intValues[Math.min(ii++, intValues.length - 1)];
+                    } else {
+                        args[i] = constructSignal(types[i].getName(), signalValuesFor(types[i]));
+                    }
+                }
+                c.setAccessible(true);
+                return c.newInstance(args);
+            }
+            // Fallback: widest int constructor
+            java.lang.reflect.Constructor<?> best = null;
+            for (java.lang.reflect.Constructor<?> c : ssCls.getDeclaredConstructors()) {
+                if (best == null || c.getParameterCount() > best.getParameterCount()) best = c;
+            }
+            if (best == null) return null;
+            int[] values = {20, 0, -75, -90, -75, -90, 8, 44, -85, -10, 12, 12,
+                    -82, -11, 14, -84, -12, 13, 3};
+            Class<?>[] types = best.getParameterTypes();
+            Object[] args = new Object[types.length];
+            for (int i = 0; i < types.length; i++) {
+                args[i] = types[i] == int.class ? values[Math.min(i, values.length - 1)] : null;
+            }
+            best.setAccessible(true);
+            return best.newInstance(args);
+        } catch (Throwable t) {
+            Throwable cause = t instanceof java.lang.reflect.InvocationTargetException ite
+                    ? ite.getCause() : t;
+            mlog("MuseMask fakeSignalStrength failed: " + cause);
+            return null;
+        }
+    }
+
+    private static int[] signalValuesFor(Class<?> cls) {
+        String n = cls.getSimpleName();
+        switch (n) {
+            case "CellSignalStrengthGsm": return new int[]{20, 0};
+            case "CellSignalStrengthCdma": return new int[]{-75, -90, -75, -90, 8};
+            case "CellSignalStrengthWcdma": return new int[]{-75, 0, -85, -10};
+            case "CellSignalStrengthTdscdma": return new int[]{-75, 0, -85};
+            case "CellSignalStrengthLte": return new int[]{-65, -85, -10, 12, 12, 2};
+            case "CellSignalStrengthNr": return new int[]{-82, -11, 14, -84, -12, 13};
+            default: return new int[]{0, 0, 0, 0, 0, 0};
+        }
+    }
+
+    private List<CellInfo> fakeCellInfo() {
+        List<CellInfo> out = new ArrayList<>();
+        addLteCell(out, 9876543, 210, 2050, -85, true);
+        addLteCell(out, 9876544, 211, 2050, -95, false);
+        addLteCell(out, 9876550, 98, 600, -102, false);
+        try {
+            Object idNr = makeCellIdentity("android.telephony.CellIdentityNr",
+                    new Object[][]{
+                            {"mNci", 123456789L}, {"mPci", 310}, {"mTac", 12345},
+                            {"mNrarfcn", 634080}, {"mNrArfcn", 634080}, {"mArfcn", 634080},
+                            {"mBands", new int[]{77}},
+                    });
+            Object ssNr = constructSignal("android.telephony.CellSignalStrengthNr",
+                    new int[]{-82, -11, 14, -84, -12, 13});
+            Object nr = makeCellInfo("android.telephony.CellInfoNr", idNr, ssNr, false);
+            out.add((CellInfo) nr);
+        } catch (Throwable t) {
+            Throwable cause = t instanceof java.lang.reflect.InvocationTargetException ite
+                    ? ite.getCause() : t;
+            mlog("MuseMask fake NR cell failed: " + cause);
+        }
+        return out;
+    }
+
+    private void addLteCell(List<CellInfo> out, int ci, int pci, int earfcn, int rsrp,
+                            boolean registered) {
+        try {
+            Object idLte = makeCellIdentity("android.telephony.CellIdentityLte",
+                    new Object[][]{
+                            {"mCi", ci}, {"mPci", pci}, {"mTac", 12345},
+                            {"mEarfcn", earfcn}, {"mBands", new int[]{4}},
+                            {"mBandwidth", 20000},
+                    });
+            Object ssLte = constructSignal("android.telephony.CellSignalStrengthLte",
+                    new int[]{-65, rsrp, -10, 12, 12, 2});
+            Object lte = makeCellInfo("android.telephony.CellInfoLte", idLte, ssLte, registered);
+            out.add((CellInfo) lte);
+        } catch (Throwable t) {
+            Throwable cause = t instanceof java.lang.reflect.InvocationTargetException ite
+                    ? ite.getCause() : t;
+            mlog("MuseMask fake LTE cell failed: " + cause);
+        }
+    }
+
+    // Build a CellIdentity via its no-arg constructor + reflective field writes.
+    // Constructor signatures vary across API levels; field names are stable.
+    private Object makeCellIdentity(String className, Object[][] extraFields) throws Throwable {
+        Class<?> cls = Class.forName(className);
+        java.lang.reflect.Constructor<?> ctor = cls.getDeclaredConstructor();
+        ctor.setAccessible(true);
+        Object id = ctor.newInstance();
+        setFieldDeepQuiet(id, "mMccStr", "310");
+        setFieldDeepQuiet(id, "mMncStr", "410");
+        setFieldDeepQuiet(id, "mMcc", 310);
+        setFieldDeepQuiet(id, "mMnc", 410);
+        setFieldDeepQuiet(id, "mAlphaLong", CARRIER);
+        setFieldDeepQuiet(id, "mAlphaShort", CARRIER);
+        setFieldDeepQuiet(id, "mAdditionalPlmns", new java.util.HashSet<>());
+        for (Object[] kv : extraFields) {
+            setFieldDeepQuiet(id, (String) kv[0], kv[1]);
+        }
+        return id;
+    }
+
+    private static void setFieldDeepQuiet(Object obj, String name, Object value) {
+        try {
+            setFieldDeep(obj, name, value);
+        } catch (Throwable ignored) {}
+    }
+
+    private Object makeCellInfo(String className, Object identity, Object signal,
+                                boolean registered) throws Throwable {
+        Object info = newInstance(className, new Class<?>[]{});
+        setFieldAny(info, new String[]{"mCellIdentity", "mCellIdentityLte",
+                "mCellIdentityNr", "mIdentity"}, identity);
+        setFieldAny(info, new String[]{"mCellSignalStrength", "mCellSignalStrengthLte",
+                "mCellSignalStrengthNr", "mSignalStrength"}, signal);
+        setFieldAny(info, new String[]{"mRegistered"}, registered);
+        setFieldDeepQuiet(info, "mTimeStamp", SystemClock.elapsedRealtimeNanos());
+        return info;
+    }
+
+    private static void setFieldAny(Object obj, String[] names, Object value) throws Throwable {
+        for (String name : names) {
+            try {
+                setFieldDeep(obj, name, value);
+                return;
+            } catch (NoSuchFieldException ignored) {}
+        }
+        throw new NoSuchFieldException(names[0]);
+    }
+
+    private static void setFieldDeep(Object obj, String name, Object value) throws Throwable {
+        Class<?> c = obj.getClass();
+        while (c != null) {
+            try {
+                Field f = c.getDeclaredField(name);
+                f.setAccessible(true);
+                f.set(obj, value);
+                return;
+            } catch (NoSuchFieldException e) {
+                c = c.getSuperclass();
+            }
+        }
+        throw new NoSuchFieldException(name);
+    }
+
+    // CellIdentity constructors vary across API levels; pick the widest declared
+    // constructor and fill arguments by type: Strings take mcc/mnc (or int mcc/mnc),
+    // the long takes nci, ints take the remaining values in order, int[] takes bands.
+    private Object constructCellIdentity(String className, Object[] strings,
+                                                long[] longs, int[] ints, int[] bands)
+            throws Throwable {
+        Class<?> cls = Class.forName(className);
+        java.lang.reflect.Constructor<?> best = null;
+        for (java.lang.reflect.Constructor<?> c : cls.getDeclaredConstructors()) {
+            boolean simple = true;
+            for (Class<?> t : c.getParameterTypes()) {
+                if (t != String.class && t != int.class && t != long.class
+                        && t != int[].class) {
+                    simple = false;
+                    break;
+                }
+            }
+            if (!simple) continue;
+            if (best == null || c.getParameterCount() > best.getParameterCount()) best = c;
+        }
+        if (best == null) throw new NoSuchMethodException(className);
+        Class<?>[] types = best.getParameterTypes();
+        Object[] args = new Object[types.length];
+        int si = 0, li = 0, ii = 0;
+        for (int i = 0; i < types.length; i++) {
+            if (types[i] == String.class) {
+                args[i] = strings[Math.min(si++, strings.length - 1)];
+            } else if (types[i] == long.class) {
+                args[i] = longs.length > 0 ? longs[Math.min(li++, longs.length - 1)] : 0L;
+            } else if (types[i] == int[].class) {
+                args[i] = bands;
+            } else if (types[i] == int.class) {
+                if (si == 0 && strings.length > 0 && ii == 0 && types.length > ints.length) {
+                    // int-mcc/mnc style constructor: first two ints are mcc/mnc
+                    args[i] = Integer.parseInt((String) strings[0]);
+                    si = 1;
+                } else if (si == 1 && strings.length > 1 && types.length > ints.length + 1
+                        && ii == 0) {
+                    args[i] = Integer.parseInt((String) strings[1]);
+                    si = 2;
+                } else {
+                    args[i] = ints[Math.min(ii++, ints.length - 1)];
+                }
+            } else {
+                args[i] = null;
+            }
+        }
+        best.setAccessible(true);
+        return best.newInstance(args);
+    }
+
+    private static Object constructSignal(String className, int[] values) throws Throwable {
+        Class<?> cls = Class.forName(className);
+        java.lang.reflect.Constructor<?> best = null;
+        for (java.lang.reflect.Constructor<?> c : cls.getDeclaredConstructors()) {
+            boolean simple = true;
+            for (Class<?> t : c.getParameterTypes()) {
+                if (t != int.class) { simple = false; break; }
+            }
+            if (!simple) continue;
+            if (best == null || c.getParameterCount() > best.getParameterCount()) best = c;
+        }
+        if (best == null) throw new NoSuchMethodException(className);
+        Class<?>[] types = best.getParameterTypes();
+        Object[] args = new Object[types.length];
+        for (int i = 0; i < types.length; i++) {
+            args[i] = types[i] == int.class ? values[Math.min(i, values.length - 1)] : null;
+        }
+        best.setAccessible(true);
+        return best.newInstance(args);
+    }
+
+    private static Object newInstance(String className, Class<?>[] types, Object... args) throws Throwable {
+        Class<?> cls = Class.forName(className);
+        java.lang.reflect.Constructor<?> ctor = cls.getDeclaredConstructor(types);
+        ctor.setAccessible(true);
+        return ctor.newInstance(args);
+    }
+
+    private static void callSetter(Object obj, String name, Class<?> type, Object arg) throws Throwable {
+        Method m = null;
+        try {
+            m = findMethod(obj.getClass(), name, type);
+        } catch (NoSuchMethodException e) {
+            // fall back to any single-arg method with an assignable parameter type
+            Class<?> c = obj.getClass();
+            while (c != null && m == null) {
+                for (Method cand : c.getDeclaredMethods()) {
+                    if (cand.getName().equals(name) && cand.getParameterCount() == 1
+                            && cand.getParameterTypes()[0].isAssignableFrom(arg.getClass())) {
+                        m = cand;
+                        break;
+                    }
+                }
+                c = c.getSuperclass();
+            }
+            if (m == null) throw e;
+        }
+        m.setAccessible(true);
+        m.invoke(obj, arg);
+    }
+
+    private static Method findMethod(Class<?> cls, String name, Class<?> type) throws Throwable {
+        Class<?> c = cls;
+        while (c != null) {
+            try {
+                return c.getDeclaredMethod(name, type);
+            } catch (NoSuchMethodException e) {
+                c = c.getSuperclass();
+            }
+        }
+        throw new NoSuchMethodException(name);
+    }
+}
