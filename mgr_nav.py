@@ -1,6 +1,7 @@
 import re, subprocess, sys, time
 
-ADB = "~/android-sdk/platform-tools/adb"
+import os
+ADB = os.path.expanduser("~/android-sdk/platform-tools/adb")
 S = ["-s", "emulator-5554"]
 
 def dump():

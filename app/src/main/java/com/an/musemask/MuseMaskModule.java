@@ -1295,8 +1295,8 @@ public class MuseMaskModule extends XposedModule {
             Field routesField = lp.getClass().getDeclaredField("mRoutes");
             routesField.setAccessible(true);
             // Rewrite the whole table to the profile LAN: keeping non-VPN
-            // routes leaked the real subnet and gateway (真实局域网网段 via
-            // 真实网关) next to the fake 192.168.1.47 address.
+            // routes leaked the real LAN subnet and gateway next to
+            // the fake 192.168.1.47 address.
             List<Object> profileRoutes = new ArrayList<>();
             Object connected = makeRoute("192.168.1.0", 24, null);
             if (connected != null) profileRoutes.add(connected);
