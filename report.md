@@ -9,7 +9,7 @@
 
 ## 固定伪装口径（一份「美国画像」档案，七项共用）
 
-- 定位：Whittier 33.965,-118.036，±约 55m 漂移，accuracy 5–15m，海拔约 38m，速度 0.2–1.0 m/s，方向随分钟缓变，竖直/速度/方向精度齐全；`isFromMockProvider/isMock=false`；GnssStatus 伪造 14 颗星（GPS/Galileo/GLONASS/北斗混合）。
+- 定位：Whittier 33.965,-118.036，白天 ±约 55m 慢速游走、画像时区 23:00–06:30 收缩为 ±12m 静止抖动，accuracy 5–15m，海拔约 38m，速度/方向由位移计算，竖直/速度/方向精度齐全；`isFromMockProvider/isMock=false`；GnssStatus 伪造 14 颗星（GPS/Galileo/GLONASS/北斗混合）。
 - 时区语言：America/Los_Angeles + en-US（TimeZone/ZoneId/Locale/LocaleList/ICU/Configuration/系统属性 persist.sys.timezone、ro.product.locale 等读取路径一致）。
 - SIM：AT&T，310410/us，ICCID 89014103211118510720、IMSI 310410123456789、IMEI 356938035643809、号码 +15625550147、SIM_STATE_READY、GSM、NR（networkType=20）；SubscriptionManager 列表伪造一条 AT&T 订阅。
 - VPN 痕迹：hasTransport(VPN)=false、NOT_VPN=true；NetworkInfo 类型改报；网卡枚举过滤 tun/wg/ppp/tap/utun/vpn 名（原生枚举为空时合成 lo+wlan0，避免空列表异常）；getLinkProperties 清洗（删 tun 路由、DNS 换 8.8.8.8/1.1.1.1、iface 名 tun→wlan0）；getAllNetworks 过滤 VPN 网络。
@@ -47,7 +47,7 @@
 | 定位回调（requestLocationUpdates/singleUpdate/getCurrentLocation） | 已覆盖 | 包装 LocationListener/Consumer 替换坐标 |
 | FusedLocation（GMS） | 已覆盖 | Task.getResult/addOnSuccessListener（基类+具体实现类动态 hook）、LocationResult.create/getLastLocation/getLocations/extractResult、LocationCallback 回调、FusedLocationProviderClient.getLastLocation/getCurrentLocation（工厂拦截后对 impl 类动态 hook，返回伪造结果的已完成 Task）；requestLocationUpdates 按请求 interval/maxUpdates 主动合成回调（真机修复，GMS 室内不送达时也不空等）。GMS 类经目标包 classloader 解析。Fused 在 GMS 进程侧的原始计算不在本模块作用域内，目标进程读到的结果被替换 |
 | isFromMockProvider | 已覆盖 | isFromMockProvider/isMock 均返回 false，验证 mock=false |
-| 坐标漂移 | 已覆盖 | ±约 55m 漂移，不钉死单点 |
+| 坐标漂移 | 已覆盖 | 白天 ±约 55m 慢速游走；画像时区夜间 23:00–06:30 收缩为 ±12m 静止抖动且拉回速度受夜间上限约束 |
 | 速度/方向/海拔 | 已覆盖 | speed 0.2–1.0 m/s、bearing 缓变、alt 约 38m，精度字段齐全 |
 | 时区 TimeZone/ZoneId | 已覆盖 | 含 android.icu.util.TimeZone |
 | 语言 Locale/Configuration | 已覆盖 | Locale（含 Category 重载）、LocaleList、Resources.getConfiguration 后处理 |
@@ -59,8 +59,8 @@
 | NetworkInfo 类型 | 已覆盖 | VPN 类型改报 WIFI/MOBILE |
 | 路由和 DNS | 已覆盖 | getLinkProperties 整表改写为画像路由（192.168.1.0/24 + 默认经 192.168.1.1，真机修复：只删 tun 路由会泄漏真实局域网）、LinkAddresses/DHCP 同步、DNS 换 8.8.8.8/1.1.1.1、iface 名清洗；getAllNetworks 过滤 VPN 网络 |
 | 网卡枚举 tun 接口 | 已覆盖 | getNetworkInterfaces 过滤 tun/wg/ppp/tap/utun/vpn 名，getByName/getByIndex 同步；守卫常驻安装，平台返回 null/空枚举时按 ConnectivityManager 重建（开关关时 tun0 仍可见，真机修复） |
-| 系统代理痕迹 | 已覆盖 | getDefaultProxy/LinkProperties.getHttpProxy 返回 null、http(s)/socks 代理系统属性读不到（测试包植入后读回 null）、ProxySelector 恒答 DIRECT、旧版 android.net.Proxy 同步清洗（归 vpn 开关） |
-| Widevine 安全级别 | 已覆盖 | MediaDrm Widevine 属性改写：securityLevel=L1、HDCP_V2_2、deviceUniqueId 按包名确定性派生（归 device 开关） |
+| 系统代理痕迹 | 已覆盖 | getDefaultProxy/LinkProperties.getHttpProxy 返回 null、http(s)/socks 代理系统属性与 http_proxy 等环境变量读不到（测试包植入属性后读回 null）、ProxySelector 恒答 DIRECT（可变列表）、旧版 android.net.Proxy 同步清洗（归 vpn 开关） |
+| Widevine 安全级别 | 已覆盖 | MediaDrm Widevine 属性改写：securityLevel=L1、HDCP_V2_2、deviceUniqueId 按包名确定性派生；带 mime 的支持查询只对 video/*、audio/* 答 true（归 device 开关） |
 | native 读 /proc/net/route | 未覆盖 | Java hook 盖不住 native 层文件读取，如实标注此限制 |
 | Build 全字段 | 已覆盖 | 15 字段反射改写 + VERSION 三项 + TIME |
 | ro.product/ro.build 属性 | 已覆盖 | SystemProperties 读取路径同步改写 |

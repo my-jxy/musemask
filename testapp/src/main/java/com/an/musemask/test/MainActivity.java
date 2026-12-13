@@ -513,6 +513,15 @@ public class MainActivity extends Activity {
             sb.append("proxySelector=").append(selector == null ? "null"
                     : selector.select(java.net.URI.create("https://example.com/")))
                     .append('\n');
+            sb.append("getenvHttpProxy=").append(System.getenv("http_proxy")).append('\n');
+            sb.append("getenvMapHasProxy=")
+                    .append(System.getenv().containsKey("http_proxy")).append('\n');
+            java.util.UUID wv = new java.util.UUID(
+                    0xEDEF8BA979D64ACEL, 0xA3C827DCD51D21EDL);
+            sb.append("wvVideoMime=").append(android.media.MediaDrm
+                    .isCryptoSchemeSupported(wv, "video/mp4")).append('\n');
+            sb.append("wvExoticMime=").append(android.media.MediaDrm
+                    .isCryptoSchemeSupported(wv, "application/x-exotic-probe")).append('\n');
             System.clearProperty("http.proxyHost");
             System.clearProperty("http.proxyPort");
             System.clearProperty("https.proxyHost");

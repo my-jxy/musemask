@@ -158,8 +158,11 @@ public class MuseMaskModule extends XposedModule {
         // 23:00 and 06:30 Los Angeles time the walk collapses to
         // stationary GPS jitter (few metres, near-zero speed); the
         // slow stroll resumes in the morning.
-        int laHour = java.time.ZonedDateTime.now(java.time.ZoneId.of(TZ_ID)).getHour();
-        boolean night = laHour >= 23 || laHour < 6;
+        java.time.ZonedDateTime laNow =
+                java.time.ZonedDateTime.now(java.time.ZoneId.of(TZ_ID));
+        int laHour = laNow.getHour();
+        boolean night = laHour >= 23 || laHour < 6
+                || (laHour == 6 && laNow.getMinute() < 30);
         double speedCap = night ? 0.06 : 1.2;
         double radiusM = night ? 12 : 80;
         double kick = night ? 0.02 : 0.25;
@@ -184,6 +187,13 @@ public class MuseMaskModule extends XposedModule {
             walkVelLat = (BASE_LAT - walkLat) * METERS_PER_DEG_LAT * 0.02;
             walkVelLng = (BASE_LNG - walkLng) * METERS_PER_DEG_LAT
                     * Math.cos(Math.toRadians(BASE_LAT)) * 0.02;
+            // The steer-back pull obeys the same speed cap, so the
+            // night shrink does not produce a brisk "walk home".
+            double pullSpeed = Math.hypot(walkVelLat, walkVelLng);
+            if (pullSpeed > speedCap) {
+                walkVelLat *= speedCap / pullSpeed;
+                walkVelLng *= speedCap / pullSpeed;
+            }
             newLat = walkLat + walkVelLat * dt / METERS_PER_DEG_LAT;
             newLng = walkLng + walkVelLng * dt
                     / (METERS_PER_DEG_LAT * Math.cos(Math.toRadians(BASE_LAT)));
@@ -388,6 +398,10 @@ public class MuseMaskModule extends XposedModule {
         safe("fused.taskHooks." + tc.getSimpleName(), () -> {
             Class<?> listenerCls = gmsClass("com.google.android.gms.tasks.OnSuccessListener");
             for (Method m : tc.getDeclaredMethods()) {
+                // Abstract declarations on the base Task class have
+                // no body to hook; the concrete implementation class
+                // is hooked separately.
+                if (java.lang.reflect.Modifier.isAbstract(m.getModifiers())) continue;
                 if (m.getName().equals("getResult")) {
                     hookMethod(m, chain -> {
                         Object result = chain.proceed();
@@ -1235,6 +1249,14 @@ public class MuseMaskModule extends XposedModule {
         return false;
     }
 
+    private static boolean isProxyEnvName(String name) {
+        if (name == null) return false;
+        String n = name.toLowerCase(java.util.Locale.ROOT);
+        return n.equals("http_proxy") || n.equals("https_proxy")
+                || n.equals("ftp_proxy") || n.equals("all_proxy")
+                || n.equals("socks_proxy") || n.equals("no_proxy");
+    }
+
     private void hookProxyHiding() throws Throwable {
         // Drop any proxy properties already present in this process;
         // the getProperty hooks below cover values set later (the
@@ -1269,6 +1291,29 @@ public class MuseMaskModule extends XposedModule {
                 Object result = chain.proceed();
                 if (result instanceof java.util.Properties props) {
                     for (String k : PROXY_PROPERTY_KEYS) props.remove(k);
+                }
+                return result;
+            });
+        });
+        safe("vpn.proxy.getenv", () -> {
+            // Environment variables are the other classic proxy
+            // trace (curl-style http_proxy/https_proxy/all_proxy).
+            hookMethod(find(System.class, "getenv", String.class), chain -> {
+                Object name = chain.getArgs().get(0);
+                if (name instanceof String n && isProxyEnvName(n)) return null;
+                return chain.proceed();
+            });
+            hookMethod(find(System.class, "getenv"), chain -> {
+                Object result = chain.proceed();
+                if (result instanceof java.util.Map<?, ?> map) {
+                    java.util.Map<String, String> copy = new java.util.HashMap<>();
+                    for (java.util.Map.Entry<?, ?> e : map.entrySet()) {
+                        String k = String.valueOf(e.getKey());
+                        if (!isProxyEnvName(k)) {
+                            copy.put(k, String.valueOf(e.getValue()));
+                        }
+                    }
+                    return java.util.Collections.unmodifiableMap(copy);
                 }
                 return result;
             });
@@ -1316,8 +1361,13 @@ public class MuseMaskModule extends XposedModule {
                 mlog("MuseMask proxy selector: no select(URI) on " + cls.getName());
                 return;
             }
-            hookMethod(select, chain ->
-                    java.util.List.of(java.net.Proxy.NO_PROXY));
+            // Mutable list: some callers add to the returned list,
+            // and List.of would throw UnsupportedOperationException.
+            hookMethod(select, chain -> {
+                java.util.List<java.net.Proxy> direct = new java.util.ArrayList<>();
+                direct.add(java.net.Proxy.NO_PROXY);
+                return direct;
+            });
             mlog("MuseMask proxy selector hooked: " + cls.getName());
         });
     }
@@ -1333,12 +1383,21 @@ public class MuseMaskModule extends XposedModule {
     private final java.util.Map<Object, java.util.UUID> drmSchemes =
             java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
 
+    private final java.util.Set<Object> drmUnknownLogged =
+            java.util.Collections.newSetFromMap(
+                    new java.util.concurrent.ConcurrentHashMap<>());
+
     private boolean isWidevineInstance(Object drm) {
         java.util.UUID scheme = drmSchemes.get(drm);
         // Unknown scheme (instance created before the constructor
         // hook could record it) is treated as Widevine: the
         // properties below are Widevine-specific queries, and a
         // detection caller asking them expects Widevine answers.
+        // Log once per instance so the case is visible if it ever
+        // actually happens.
+        if (scheme == null && drm != null && drmUnknownLogged.add(drm)) {
+            mlog("MuseMask MediaDrm: unknown-scheme instance treated as Widevine");
+        }
         return scheme == null || WIDEVINE_UUID.equals(scheme);
     }
 
@@ -1371,7 +1430,14 @@ public class MuseMaskModule extends XposedModule {
                                 java.util.UUID.class, String.class),
                         chain -> {
                             Object scheme = chain.getArgs().get(0);
-                            if (WIDEVINE_UUID.equals(scheme)) return true;
+                            Object mime = chain.getArgs().get(1);
+                            // Answer true only for the media types a
+                            // Widevine CDM plausibly serves; exotic
+                            // mime probes get the real answer.
+                            if (WIDEVINE_UUID.equals(scheme) && mime instanceof String m
+                                    && (m.startsWith("video/") || m.startsWith("audio/"))) {
+                                return true;
+                            }
                             return chain.proceed();
                         });
             } catch (Throwable ignored) {}
