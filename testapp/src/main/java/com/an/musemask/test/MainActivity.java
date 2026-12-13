@@ -460,6 +460,67 @@ public class MainActivity extends Activity {
             sb.append("linkProps error: ").append(t).append('\n');
         }
 
+        // ---- borrow-20261214 probes: MediaDrm / proxy traces ----
+        try {
+            java.util.UUID widevine = new java.util.UUID(
+                    0xEDEF8BA979D64ACEL, 0xA3C827DCD51D21EDL);
+            sb.append("mediadrm_supported=")
+                    .append(android.media.MediaDrm.isCryptoSchemeSupported(widevine))
+                    .append('\n');
+            android.media.MediaDrm drm = new android.media.MediaDrm(widevine);
+            try {
+                sb.append("mediadrm_securityLevel=")
+                        .append(drm.getPropertyString("securityLevel")).append('\n');
+                sb.append("mediadrm_hdcpLevel=")
+                        .append(drm.getPropertyString("hdcpLevel")).append('\n');
+                sb.append("mediadrm_maxHdcpLevel=")
+                        .append(drm.getPropertyString("maxHdcpLevel")).append('\n');
+                byte[] duid = drm.getPropertyByteArray("deviceUniqueId");
+                sb.append("mediadrm_deviceUniqueId=").append(hexPrefix(duid, 8))
+                        .append(" len=").append(duid == null ? -1 : duid.length)
+                        .append('\n');
+            } finally {
+                try { drm.close(); } catch (Throwable ignored) {}
+            }
+        } catch (Throwable t) {
+            sb.append("mediadrm error: ").append(t).append('\n');
+        }
+
+        try {
+            ConnectivityManager cm3 = (ConnectivityManager)
+                    getSystemService(Context.CONNECTIVITY_SERVICE);
+            sb.append("defaultProxy=").append(cm3.getDefaultProxy()).append('\n');
+            android.net.LinkProperties lp2 = cm3.getLinkProperties(cm3.getActiveNetwork());
+            sb.append("linkHttpProxy=")
+                    .append(lp2 == null ? "lp-null" : lp2.getHttpProxy()).append('\n');
+            // Plant proxy properties, then read them back: baseline
+            // shows the planted values, the module must hide them.
+            System.setProperty("http.proxyHost", "10.0.0.99");
+            System.setProperty("http.proxyPort", "8080");
+            System.setProperty("https.proxyHost", "10.0.0.99");
+            System.setProperty("socksProxyHost", "10.0.0.99");
+            sb.append("httpProxyProp=").append(System.getProperty("http.proxyHost"))
+                    .append('\n');
+            sb.append("httpsProxyProp=").append(System.getProperty("https.proxyHost"))
+                    .append('\n');
+            sb.append("socksProxyProp=").append(System.getProperty("socksProxyHost"))
+                    .append('\n');
+            sb.append("httpProxyPropDefault=").append(
+                    System.getProperty("http.proxyHost", "DEF")).append('\n');
+            sb.append("useSystemProxies=").append(
+                    System.getProperty("java.net.useSystemProxies")).append('\n');
+            java.net.ProxySelector selector = java.net.ProxySelector.getDefault();
+            sb.append("proxySelector=").append(selector == null ? "null"
+                    : selector.select(java.net.URI.create("https://example.com/")))
+                    .append('\n');
+            System.clearProperty("http.proxyHost");
+            System.clearProperty("http.proxyPort");
+            System.clearProperty("https.proxyHost");
+            System.clearProperty("socksProxyHost");
+        } catch (Throwable t) {
+            sb.append("proxy error: ").append(t).append('\n');
+        }
+
         String text = sb.toString();
         Log.i(TAG, "\n" + text);
         out.setText(text);
@@ -469,6 +530,15 @@ public class MainActivity extends Activity {
         if (l == null) return "null";
         return l.getLatitude() + "," + l.getLongitude() + " acc=" + l.getAccuracy()
                 + " provider=" + l.getProvider();
+    }
+
+    private static String hexPrefix(byte[] data, int maxBytes) {
+        if (data == null) return "null";
+        StringBuilder hb = new StringBuilder();
+        for (int i = 0; i < Math.min(maxBytes, data.length); i++) {
+            hb.append(String.format(Locale.US, "%02x", data[i]));
+        }
+        return hb.toString();
     }
 
     private static String intToIp(int ip) {

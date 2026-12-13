@@ -93,6 +93,9 @@ public class MuseMaskModule extends XposedModule {
         safe("vpn.interfacesGuard", this::hookNetworkInterfacesGuard);
         if (cfgVpn) safe("vpn", this::hookVpn);
         if (cfgDevice) safe("device", this::hookDevice);
+        // Widevine L1 is part of the device profile (the Pixel 9 Pro
+        // ships an L1 CDM), so it rides the device switch.
+        if (cfgDevice) safe("mediadrm", this::hookMediaDrm);
         if (cfgWifi) safe("wifi", this::hookWifi);
         if (cfgCell) safe("cell", this::hookCell);
     }
@@ -1206,6 +1209,222 @@ public class MuseMaskModule extends XposedModule {
                 return result;
             });
         });
+        safe("vpn.proxy", this::hookProxyHiding);
+    }
+
+    // ---------------- 代理痕迹隐藏（归 vpn 开关） ----------------
+
+    // A TUN-mode proxy leaves no VPN transport flag, but the system
+    // proxy configuration is still readable through several Java
+    // surfaces. Hide all of them so the process looks proxy-free;
+    // turning the vpn switch off restores full passthrough.
+    private static final String[] PROXY_PROPERTY_KEYS = {
+            "http.proxyHost", "http.proxyPort",
+            "https.proxyHost", "https.proxyPort",
+            "ftp.proxyHost", "ftp.proxyPort",
+            "socksProxyHost", "socksProxyPort",
+            "http.nonProxyHosts", "https.nonProxyHosts",
+            "ftp.nonProxyHosts", "socksNonProxyHosts",
+    };
+
+    private static boolean isProxyPropertyKey(String key) {
+        if (key == null) return false;
+        for (String k : PROXY_PROPERTY_KEYS) {
+            if (k.equals(key)) return true;
+        }
+        return false;
+    }
+
+    private void hookProxyHiding() throws Throwable {
+        // Drop any proxy properties already present in this process;
+        // the getProperty hooks below cover values set later (the
+        // framework re-applies the network proxy as system
+        // properties when the default network changes).
+        for (String k : PROXY_PROPERTY_KEYS) {
+            try { System.clearProperty(k); } catch (Throwable ignored) {}
+        }
+        safe("vpn.proxy.defaultProxy", () ->
+                hookMethod(find(ConnectivityManager.class, "getDefaultProxy"),
+                        chain -> null));
+        safe("vpn.proxy.linkHttpProxy", () -> {
+            Class<?> lpCls = Class.forName("android.net.LinkProperties");
+            hookMethod(lpCls.getMethod("getHttpProxy"), chain -> null);
+        });
+        safe("vpn.proxy.systemProperties", () -> {
+            hookMethod(find(System.class, "getProperty", String.class), chain -> {
+                String key = (String) chain.getArgs().get(0);
+                if ("java.net.useSystemProxies".equals(key)) return "false";
+                if (isProxyPropertyKey(key)) return null;
+                return chain.proceed();
+            });
+            hookMethod(find(System.class, "getProperty", String.class, String.class),
+                    chain -> {
+                        String key = (String) chain.getArgs().get(0);
+                        if ("java.net.useSystemProxies".equals(key)) return "false";
+                        // Unset semantics: hand back the caller's default.
+                        if (isProxyPropertyKey(key)) return chain.getArgs().get(1);
+                        return chain.proceed();
+                    });
+            hookMethod(find(System.class, "getProperties"), chain -> {
+                Object result = chain.proceed();
+                if (result instanceof java.util.Properties props) {
+                    for (String k : PROXY_PROPERTY_KEYS) props.remove(k);
+                }
+                return result;
+            });
+        });
+        safe("vpn.proxy.selector", this::hookProxySelector);
+        safe("vpn.proxy.legacyAndroidNetProxy", () -> {
+            Class<?> proxyCls = Class.forName("android.net.Proxy");
+            for (Method m : proxyCls.getDeclaredMethods()) {
+                String n = m.getName();
+                if (n.equals("getDefaultHost") || n.equals("getHost")) {
+                    hookMethod(m, chain -> null);
+                } else if (n.equals("getDefaultPort") || n.equals("getPort")) {
+                    hookMethod(m, chain -> -1);
+                }
+            }
+        });
+    }
+
+    private final java.util.Set<Class<?>> proxySelectorHookedClasses =
+            java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<>());
+
+    // select() must answer "direct" for every URI. The concrete
+    // selector class is platform-internal, so hook whatever
+    // getDefault() returns, now and for any later replacement.
+    private void hookProxySelector() throws Throwable {
+        java.net.ProxySelector current = java.net.ProxySelector.getDefault();
+        if (current != null) ensureProxySelectorHooks(current.getClass());
+        hookMethod(find(java.net.ProxySelector.class, "getDefault"), chain -> {
+            Object result = chain.proceed();
+            if (result != null) ensureProxySelectorHooks(result.getClass());
+            return result;
+        });
+    }
+
+    private void ensureProxySelectorHooks(Class<?> cls) {
+        if (cls == null || !proxySelectorHookedClasses.add(cls)) return;
+        safe("vpn.proxy.selector." + cls.getSimpleName(), () -> {
+            Method select = null;
+            for (Class<?> c = cls; c != null && select == null; c = c.getSuperclass()) {
+                try {
+                    select = c.getDeclaredMethod("select", java.net.URI.class);
+                } catch (NoSuchMethodException ignored) {}
+            }
+            if (select == null) {
+                mlog("MuseMask proxy selector: no select(URI) on " + cls.getName());
+                return;
+            }
+            hookMethod(select, chain ->
+                    java.util.List.of(java.net.Proxy.NO_PROXY));
+            mlog("MuseMask proxy selector hooked: " + cls.getName());
+        });
+    }
+
+    // ---------------- MediaDrm / Widevine L1 ----------------
+
+    private static final java.util.UUID WIDEVINE_UUID =
+            new java.util.UUID(0xEDEF8BA979D64ACEL, 0xA3C827DCD51D21EDL);
+
+    // Scheme per MediaDrm instance, recorded by the constructor
+    // hook. Only Widevine answers are rewritten; other schemes
+    // (ClearKey etc.) keep their real properties.
+    private final java.util.Map<Object, java.util.UUID> drmSchemes =
+            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+
+    private boolean isWidevineInstance(Object drm) {
+        java.util.UUID scheme = drmSchemes.get(drm);
+        // Unknown scheme (instance created before the constructor
+        // hook could record it) is treated as Widevine: the
+        // properties below are Widevine-specific queries, and a
+        // detection caller asking them expects Widevine answers.
+        return scheme == null || WIDEVINE_UUID.equals(scheme);
+    }
+
+    private void hookMediaDrm() throws Throwable {
+        Class<?> drmCls = Class.forName("android.media.MediaDrm");
+        safe("mediadrm.ctor", () -> {
+            java.lang.reflect.Constructor<?> ctor =
+                    drmCls.getDeclaredConstructor(java.util.UUID.class);
+            hook(ctor).intercept(chain -> {
+                Object result = chain.proceed();
+                try {
+                    Object self = chain.getThisObject();
+                    Object scheme = chain.getArgs().get(0);
+                    if (self != null && scheme instanceof java.util.UUID uuid) {
+                        drmSchemes.put(self, uuid);
+                    }
+                } catch (Throwable ignored) {}
+                return result;
+            });
+        });
+        safe("mediadrm.supported", () -> {
+            hookMethod(drmCls.getMethod("isCryptoSchemeSupported", java.util.UUID.class),
+                    chain -> {
+                        Object scheme = chain.getArgs().get(0);
+                        if (WIDEVINE_UUID.equals(scheme)) return true;
+                        return chain.proceed();
+                    });
+            try {
+                hookMethod(drmCls.getMethod("isCryptoSchemeSupported",
+                                java.util.UUID.class, String.class),
+                        chain -> {
+                            Object scheme = chain.getArgs().get(0);
+                            if (WIDEVINE_UUID.equals(scheme)) return true;
+                            return chain.proceed();
+                        });
+            } catch (Throwable ignored) {}
+        });
+        safe("mediadrm.propertyString", () ->
+                hookMethod(drmCls.getMethod("getPropertyString", String.class), chain -> {
+                    if (!isWidevineInstance(chain.getThisObject())) {
+                        return chain.proceed();
+                    }
+                    String name = (String) chain.getArgs().get(0);
+                    switch (name) {
+                        case "securityLevel":
+                            return "L1";
+                        case "hdcpLevel":
+                        case "maxHdcpLevel":
+                            return "HDCP_V2_2";
+                        case "usageReportingSupport":
+                            return "true";
+                        case "vendor":
+                            return "Google";
+                        default:
+                            return chain.proceed();
+                    }
+                }));
+        safe("mediadrm.propertyByteArray", () ->
+                hookMethod(drmCls.getMethod("getPropertyByteArray", String.class), chain -> {
+                    if (!isWidevineInstance(chain.getThisObject())) {
+                        return chain.proceed();
+                    }
+                    String name = (String) chain.getArgs().get(0);
+                    if ("deviceUniqueId".equals(name)) {
+                        return fakeDrmId("device");
+                    }
+                    if ("provisioningUniqueId".equals(name)) {
+                        return fakeDrmId("provisioning");
+                    }
+                    return chain.proceed();
+                }));
+    }
+
+    // Deterministic per-package Widevine id, same derivation style
+    // as fakeAndroidId: stable across calls and restarts, distinct
+    // per target package.
+    private byte[] fakeDrmId(String kind) {
+        try {
+            java.security.MessageDigest md =
+                    java.security.MessageDigest.getInstance("SHA-256");
+            String seed = "musemask-widevine-" + kind + ":" + currentPackageName();
+            return md.digest(seed.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        } catch (Throwable t) {
+            mlog("MuseMask fakeDrmId failed: " + t);
+            return new byte[32];
+        }
     }
 
     private static List<Object> synthesizeInterfaces(Class<?> niCls) throws Throwable {
@@ -1349,6 +1568,11 @@ public class MuseMaskModule extends XposedModule {
             ifaceField.setAccessible(true);
             String iface = (String) ifaceField.get(lp);
             if (isVpnInterfaceName(iface)) ifaceField.set(lp, "wlan0");
+        } catch (Throwable ignored) {}
+        try {
+            Field proxyField = lp.getClass().getDeclaredField("mHttpProxy");
+            proxyField.setAccessible(true);
+            proxyField.set(lp, null);
         } catch (Throwable ignored) {}
     }
 
