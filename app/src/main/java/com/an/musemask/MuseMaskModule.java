@@ -70,7 +70,6 @@ public class MuseMaskModule extends XposedModule {
 
     private void mlog(String msg) {
         log(android.util.Log.INFO, "MuseMask", msg);
-        android.util.Log.i("MuseMaskDiag", msg);
     }
 
     @Override
@@ -87,6 +86,11 @@ public class MuseMaskModule extends XposedModule {
         if (cfgLoc) safe("location", this::hookLocation);
         if (cfgTz) safe("timezone", this::hookTimeZoneLocale);
         if (cfgSim) safe("sim", this::hookSim);
+        // The interface-enumeration guard is always installed: the platform
+        // may return null from getNetworkInterfaces(), and ordinary callers
+        // dereference the Enumeration without a null check. With the VPN
+        // switch off it is a pure passthrough that only repairs null.
+        safe("vpn.interfacesGuard", this::hookNetworkInterfacesGuard);
         if (cfgVpn) safe("vpn", this::hookVpn);
         if (cfgDevice) safe("device", this::hookDevice);
         if (cfgWifi) safe("wifi", this::hookWifi);
@@ -405,16 +409,116 @@ public class MuseMaskModule extends XposedModule {
                 }
             }
             mlog("MuseMask fused: task hooks installed on " + tc.getName());
-            android.util.Log.i("MuseMaskDiag", "task hooks installed on " + tc.getName());
         });
     }
 
     private final java.util.Set<Class<?>> clientHookedClasses =
             java.util.Collections.synchronizedSet(new java.util.HashSet<>());
 
+    // Synthetic fused deliveries, keyed by the app's LocationCallback.
+    // Real GMS delivery indoors can stall for minutes, leaving the app
+    // with no callback at all; the module therefore also synthesizes
+    // fake LocationResult deliveries on the request's own cadence.
+    private final java.util.Map<Object, android.os.Handler> syntheticHandlers =
+            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+    private final java.util.Map<Object, Runnable> syntheticTasks =
+            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+
+    private static boolean isFusedCallback(Object o) {
+        if (o == null) return false;
+        Class<?> c = o.getClass();
+        while (c != null) {
+            if (c.getName().equals("com.google.android.gms.location.LocationCallback")) {
+                return true;
+            }
+            c = c.getSuperclass();
+        }
+        return false;
+    }
+
+    private static long readRequestLong(Object request, long fallback, String... names) {
+        if (request == null) return fallback;
+        for (String name : names) {
+            try {
+                Object v = request.getClass().getMethod(name).invoke(request);
+                if (v instanceof Number n) return n.longValue();
+            } catch (Throwable ignored) {}
+        }
+        return fallback;
+    }
+
+    private void cancelSyntheticFused(Object callback) {
+        if (callback == null) return;
+        android.os.Handler h = syntheticHandlers.remove(callback);
+        Runnable r = syntheticTasks.remove(callback);
+        if (h != null && r != null) h.removeCallbacks(r);
+    }
+
+    private void scheduleSyntheticFused(List<Object> args) {
+        Object callback = null;
+        Object request = null;
+        android.os.Looper looper = null;
+        java.util.concurrent.Executor executor = null;
+        for (Object a : args) {
+            if (a == null) continue;
+            if (isFusedCallback(a)) callback = a;
+            else if (a.getClass().getName().equals(
+                    "com.google.android.gms.location.LocationRequest")) request = a;
+            else if (a instanceof android.os.Looper l) looper = l;
+            else if (a instanceof java.util.concurrent.Executor e) executor = e;
+        }
+        if (callback == null) return; // PendingIntent path: extractResult covers it
+        long intervalMs = readRequestLong(request, 5000,
+                "getIntervalMillis", "getInterval", "getMinUpdateIntervalMillis");
+        if (intervalMs <= 0) intervalMs = 1000;
+        intervalMs = Math.max(1000, Math.min(60000, intervalMs));
+        long maxUpdates = readRequestLong(request, Integer.MAX_VALUE,
+                "getMaxUpdates", "getNumUpdates");
+        if (maxUpdates <= 0) maxUpdates = Integer.MAX_VALUE;
+        final long interval = intervalMs;
+        final long max = maxUpdates;
+        final Object cb = callback;
+        final java.util.concurrent.Executor exec = executor;
+        cancelSyntheticFused(cb);
+        android.os.Handler handler = new android.os.Handler(
+                looper != null ? looper : android.os.Looper.getMainLooper());
+        int[] delivered = {0};
+        Runnable task = new Runnable() {
+            @Override
+            public void run() {
+                if (delivered[0] >= max) return;
+                try {
+                    Class<?> resultCls = gmsClass(
+                            "com.google.android.gms.location.LocationResult");
+                    Object result = resultCls.getMethod("create", List.class)
+                            .invoke(null, List.of(fakeLocation("fused")));
+                    Method onResult = cb.getClass().getMethod("onLocationResult", resultCls);
+                    Runnable deliver = () -> {
+                        try {
+                            onResult.invoke(cb, result);
+                        } catch (Throwable t) {
+                            mlog("MuseMask fused synthetic deliver failed: " + t);
+                        }
+                    };
+                    if (exec != null) exec.execute(deliver); else deliver.run();
+                } catch (Throwable t) {
+                    mlog("MuseMask fused synthetic failed: " + t);
+                    return;
+                }
+                delivered[0]++;
+                if (delivered[0] < max) handler.postDelayed(this, interval);
+            }
+        };
+        syntheticHandlers.put(cb, handler);
+        syntheticTasks.put(cb, task);
+        handler.postDelayed(task, 300);
+    }
+
     // Hook getLastLocation/getCurrentLocation on the concrete fused client
     // impl: return an already-completed Task carrying the fake location, so
     // every listener/getResult path downstream sees only the fake value.
+    // requestLocationUpdates additionally gets synthetic deliveries (above);
+    // genuine GMS deliveries still pass through the LocationResult hooks.
     private void ensureClientHooks(Class<?> impl) {
         if (impl == null || !clientHookedClasses.add(impl)) return;
         safe("fused.clientHooks." + impl.getSimpleName(), () -> {
@@ -425,9 +529,26 @@ public class MuseMaskModule extends XposedModule {
                         || m.getName().equals("getCurrentLocation")) {
                     hookMethod(m, chain ->
                             forResult.invoke(null, fakeLocation("fused")));
+                } else if (m.getName().equals("requestLocationUpdates")) {
+                    hookMethod(m, chain -> {
+                        Object result = chain.proceed();
+                        try {
+                            scheduleSyntheticFused(new ArrayList<>(chain.getArgs()));
+                        } catch (Throwable t) {
+                            mlog("MuseMask fused synthetic schedule failed: " + t);
+                        }
+                        return result;
+                    });
+                } else if (m.getName().equals("removeLocationUpdates")) {
+                    hookMethod(m, chain -> {
+                        for (Object a : chain.getArgs()) {
+                            if (isFusedCallback(a)) cancelSyntheticFused(a);
+                        }
+                        return chain.proceed();
+                    });
                 }
             }
-            android.util.Log.i("MuseMaskDiag", "client hooks installed on " + impl.getName());
+            mlog("MuseMask fused: client hooks installed on " + impl.getName());
         });
     }
 
@@ -719,6 +840,132 @@ public class MuseMaskModule extends XposedModule {
 
     // ---------------- VPN 痕迹 ----------------
 
+    // Always installed. The platform returns null from
+    // getNetworkInterfaces() on this device, and ordinary callers
+    // dereference the Enumeration unchecked, so null must never escape.
+    // cfgVpn on: filter VPN interfaces (synthesize lo+wlan0 when the native
+    // enumeration is empty/null). cfgVpn off: pure passthrough; a null
+    // result is repaired by probing well-known interface names through
+    // getByName so real interfaces (including tun0) stay visible.
+    private void hookNetworkInterfacesGuard() throws Throwable {
+        Class<?> niCls = Class.forName("java.net.NetworkInterface");
+        hookMethod(niCls.getMethod("getNetworkInterfaces"), chain -> {
+            try {
+                Object result = chain.proceed();
+                if (result instanceof java.util.Enumeration<?> en) {
+                    List<Object> all = new ArrayList<>();
+                    while (en.hasMoreElements()) all.add(en.nextElement());
+                    if (!all.isEmpty()) {
+                        if (!cfgVpn) return java.util.Collections.enumeration(all);
+                        List<Object> kept = new ArrayList<>();
+                        for (Object ni : all) {
+                            String name = (String) niCls.getMethod("getName").invoke(ni);
+                            if (!isVpnInterfaceName(name)) kept.add(ni);
+                        }
+                        return java.util.Collections.enumeration(kept);
+                    }
+                }
+                // Native enumeration is null/empty for ordinary apps on this
+                // device. Rebuild it from ConnectivityManager so real
+                // interfaces (tun0 included when the VPN switch is off)
+                // stay visible instead of an empty list.
+                List<Object> built = buildInterfacesFromConnectivity(niCls);
+                if (!built.isEmpty()) return java.util.Collections.enumeration(built);
+                if (cfgVpn) {
+                    return java.util.Collections.enumeration(synthesizeInterfaces(niCls));
+                }
+                return java.util.Collections.enumeration(new ArrayList<>());
+            } catch (Throwable t) {
+                mlog("MuseMask vpn.networkInterfaces guard failed: " + t);
+                return java.util.Collections.enumeration(new ArrayList<>());
+            }
+        });
+        hookMethod(niCls.getMethod("getByName", String.class), chain -> {
+            String name = (String) chain.getArgs().get(0);
+            if (cfgVpn && isVpnInterfaceName(name)) return null;
+            return chain.proceed();
+        });
+        hookMethod(niCls.getMethod("getByIndex", int.class), chain -> {
+            Object result = chain.proceed();
+            if (cfgVpn && result != null) {
+                String name = (String) niCls.getMethod("getName").invoke(result);
+                if (isVpnInterfaceName(name)) return null;
+            }
+            return result;
+        });
+    }
+
+    private List<Object> buildInterfacesFromConnectivity(Class<?> niCls) {
+        List<Object> out = new ArrayList<>();
+        try {
+            Object app = Class.forName("android.app.ActivityThread")
+                    .getMethod("currentApplication").invoke(null);
+            if (app == null) return out;
+            Object cm = app.getClass().getMethod("getSystemService", String.class)
+                    .invoke(app, "connectivity");
+            if (cm == null) return out;
+            out.add(makeInterface(niCls, "lo", 1, "127.0.0.1", 8, null));
+            java.util.Set<String> seen = new java.util.HashSet<>();
+            seen.add("lo");
+            int index = 2;
+            Object networks = cm.getClass().getMethod("getAllNetworks").invoke(cm);
+            if (networks instanceof Network[] nets) {
+                Method getLp = cm.getClass().getMethod("getLinkProperties", Network.class);
+                for (Network net : nets) {
+                    try {
+                        Object lp = getLp.invoke(cm, net);
+                        if (lp == null) continue;
+                        String iface = (String) lp.getClass()
+                                .getMethod("getInterfaceName").invoke(lp);
+                        if (iface == null || !seen.add(iface)) continue;
+                        if (cfgVpn && isVpnInterfaceName(iface)) continue;
+                        // Keep the enumeration to the profile's Wi-Fi face
+                        // (plus the real tun when the VPN switch is off);
+                        // cellular rmnet entries would duplicate the
+                        // profile address after LinkProperties sanitizing.
+                        boolean wanted = iface.equals("wlan0") || iface.equals("eth0")
+                                || (!cfgVpn && isVpnInterfaceName(iface));
+                        if (!wanted) continue;
+                        String ip = null;
+                        int prefix = 24;
+                        Object addrs = lp.getClass().getMethod("getLinkAddresses").invoke(lp);
+                        if (addrs instanceof List<?> list) {
+                            for (Object la : list) {
+                                Object addr = la.getClass().getMethod("getAddress").invoke(la);
+                                if (addr instanceof java.net.Inet4Address v4) {
+                                    ip = v4.getHostAddress();
+                                    prefix = (Integer) la.getClass()
+                                            .getMethod("getPrefixLength").invoke(la);
+                                    break;
+                                }
+                            }
+                        }
+                        if (ip == null) continue;
+                        out.add(makeInterface(niCls, iface, index++, ip, prefix,
+                                broadcastOf(ip, prefix)));
+                    } catch (Throwable ignored) {}
+                }
+            }
+        } catch (Throwable t) {
+            mlog("MuseMask buildInterfacesFromConnectivity failed: " + t);
+        }
+        return out;
+    }
+
+    private static String broadcastOf(String ip, int prefix) {
+        try {
+            if (prefix < 0 || prefix > 30) return null;
+            long v = 0;
+            for (String part : ip.split("\\.")) v = (v << 8) | Long.parseLong(part);
+            long hostMask = (1L << (32 - prefix)) - 1;
+            long b = v | hostMask;
+            return ((b >> 24) & 255) + "." + ((b >> 16) & 255) + "."
+                    + ((b >> 8) & 255) + "." + (b & 255);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
     private void hookVpn() throws Throwable {
         hookMethod(find(NetworkCapabilities.class, "hasTransport", int.class), chain -> {
             int transport = (Integer) chain.getArgs().get(0);
@@ -742,42 +989,9 @@ public class MuseMaskModule extends XposedModule {
             if ("VPN".equals(r)) return "WIFI";
             return r;
         });
-        safe("vpn.networkInterfaces", () -> {
-            Class<?> niCls = Class.forName("java.net.NetworkInterface");
-            hookMethod(niCls.getMethod("getNetworkInterfaces"), chain -> {
-                try {
-                    Object result = chain.proceed();
-                    if (result instanceof java.util.Enumeration<?> en) {
-                        List<Object> kept = new ArrayList<>();
-                        while (en.hasMoreElements()) {
-                            Object ni = en.nextElement();
-                            String name = (String) niCls.getMethod("getName").invoke(ni);
-                            if (!isVpnInterfaceName(name)) kept.add(ni);
-                        }
-                        return java.util.Collections.enumeration(kept);
-                    }
-                    // Native enumeration is empty on some environments; an empty
-                    // interface list looks anomalous, so synthesize lo + wlan0.
-                    return java.util.Collections.enumeration(synthesizeInterfaces(niCls));
-                } catch (Throwable t) {
-                    mlog("MuseMask vpn.networkInterfaces filter failed: " + t);
-                    return java.util.Collections.enumeration(new ArrayList<>());
-                }
-            });
-            hookMethod(niCls.getMethod("getByName", String.class), chain -> {
-                String name = (String) chain.getArgs().get(0);
-                if (isVpnInterfaceName(name)) return null;
-                return chain.proceed();
-            });
-            hookMethod(niCls.getMethod("getByIndex", int.class), chain -> {
-                Object result = chain.proceed();
-                if (result != null) {
-                    String name = (String) niCls.getMethod("getName").invoke(result);
-                    if (isVpnInterfaceName(name)) return null;
-                }
-                return result;
-            });
-        });
+        // getNetworkInterfaces/getByName/getByIndex live in
+        // hookNetworkInterfacesGuard (always installed, cfgVpn-gated inside).
+
         safe("vpn.linkProperties", () -> {
             hookMethod(find(ConnectivityManager.class, "getLinkProperties", Network.class),
                     chain -> {
@@ -860,20 +1074,21 @@ public class MuseMaskModule extends XposedModule {
         return false;
     }
 
-    private Object makeDefaultRoute() {
+    private Object makeRoute(String dest, int prefixLen, String gateway) {
         try {
             Class<?> routeCls = Class.forName("android.net.RouteInfo");
             Class<?> prefixCls = Class.forName("android.net.IpPrefix");
             Object prefix = prefixCls
                     .getConstructor(java.net.InetAddress.class, int.class)
-                    .newInstance(java.net.InetAddress.getByName("0.0.0.0"), 0);
-            java.net.InetAddress gateway = java.net.InetAddress.getByName("192.168.1.1");
+                    .newInstance(java.net.InetAddress.getByName(dest), prefixLen);
+            java.net.InetAddress gw = gateway == null ? null
+                    : java.net.InetAddress.getByName(gateway);
             // RouteInfo(IpPrefix, InetAddress gateway, String iface, int type)
             for (java.lang.reflect.Constructor<?> c : routeCls.getDeclaredConstructors()) {
                 Class<?>[] t = c.getParameterTypes();
                 if (t.length == 4 && t[0] == prefixCls) {
                     c.setAccessible(true);
-                    return c.newInstance(prefix, gateway, "wlan0", 1); // RTN_UNICAST
+                    return c.newInstance(prefix, gw, "wlan0", 1); // RTN_UNICAST
                 }
             }
             // RouteInfo(InetAddress dest, int prefixLength, InetAddress gateway, String iface)
@@ -881,14 +1096,18 @@ public class MuseMaskModule extends XposedModule {
                 Class<?>[] t = c.getParameterTypes();
                 if (t.length == 4 && t[0] == java.net.InetAddress.class) {
                     c.setAccessible(true);
-                    return c.newInstance(java.net.InetAddress.getByName("0.0.0.0"),
-                            0, gateway, "wlan0");
+                    return c.newInstance(java.net.InetAddress.getByName(dest),
+                            prefixLen, gw, "wlan0");
                 }
             }
         } catch (Throwable t) {
-            mlog("MuseMask makeDefaultRoute failed: " + t);
+            mlog("MuseMask makeRoute failed: " + t);
         }
         return null;
+    }
+
+    private Object makeDefaultRoute() {
+        return makeRoute("0.0.0.0", 0, "192.168.1.1");
     }
 
     private void sanitizeLinkProperties(Object lp) {
@@ -896,27 +1115,36 @@ public class MuseMaskModule extends XposedModule {
         try {
             Field routesField = lp.getClass().getDeclaredField("mRoutes");
             routesField.setAccessible(true);
-            List<?> routes = (List<?>) routesField.get(lp);
-            if (routes != null) {
-                List<Object> kept = new ArrayList<>();
-                for (Object route : routes) {
-                    String iface = null;
-                    try {
-                        iface = (String) route.getClass().getMethod("getInterface").invoke(route);
-                    } catch (Throwable ignored) {}
-                    if (!isVpnInterfaceName(iface)) kept.add(route);
-                }
-                // A real Wi-Fi network always has a default route; an empty
-                // route table after cleaning is itself anomalous.
-                if (kept.isEmpty()) {
-                    Object def = makeDefaultRoute();
-                    if (def != null) kept.add(def);
-                }
-                routesField.set(lp, kept);
-            }
+            // Rewrite the whole table to the profile LAN: keeping non-VPN
+            // routes leaked the real subnet and gateway (真实局域网网段 via
+            // 真实网关) next to the fake 192.168.1.47 address.
+            List<Object> profileRoutes = new ArrayList<>();
+            Object connected = makeRoute("192.168.1.0", 24, null);
+            if (connected != null) profileRoutes.add(connected);
+            Object def = makeDefaultRoute();
+            if (def != null) profileRoutes.add(def);
+            if (!profileRoutes.isEmpty()) routesField.set(lp, profileRoutes);
         } catch (Throwable t) {
             mlog("MuseMask sanitize routes failed: " + t);
         }
+        try {
+            Field addrsField = lp.getClass().getDeclaredField("mLinkAddresses");
+            addrsField.setAccessible(true);
+            Class<?> linkAddrCls = Class.forName("android.net.LinkAddress");
+            Object linkAddr = linkAddrCls
+                    .getConstructor(java.net.InetAddress.class, int.class)
+                    .newInstance(java.net.InetAddress.getByName("192.168.1.47"), 24);
+            List<Object> addrs = new ArrayList<>();
+            addrs.add(linkAddr);
+            addrsField.set(lp, addrs);
+        } catch (Throwable t) {
+            mlog("MuseMask sanitize linkAddresses failed: " + t);
+        }
+        try {
+            Field dhcpField = lp.getClass().getDeclaredField("mDhcpServerAddress");
+            dhcpField.setAccessible(true);
+            dhcpField.set(lp, java.net.InetAddress.getByName("192.168.1.1"));
+        } catch (Throwable ignored) {}
         try {
             Field dnsField = lp.getClass().getDeclaredField("mDnses");
             dnsField.setAccessible(true);

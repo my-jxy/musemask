@@ -1,7 +1,7 @@
 # Muse 伪装（com.an.musemask）— 构建与模拟器验证报告
 
 日期：2026-12-13
-状态：**模拟器双框架验证通过，未装真机，等用户点头。**
+状态：**真机验证通过（2026-12-13 晚装机，主空间 + 次级用户均已生效）。**
 
 ## 是什么
 
@@ -45,7 +45,7 @@
 |---|---|---|
 | 定位 getLastKnownLocation | 已覆盖 | 返回伪造 Whittier 漂移坐标，模拟器验证通过 |
 | 定位回调（requestLocationUpdates/singleUpdate/getCurrentLocation） | 已覆盖 | 包装 LocationListener/Consumer 替换坐标 |
-| FusedLocation（GMS） | 已覆盖 | Task.getResult/addOnSuccessListener（基类+具体实现类动态 hook）、LocationResult.create/getLastLocation/getLocations/extractResult、LocationCallback 回调、FusedLocationProviderClient.getLastLocation/getCurrentLocation（工厂拦截后对 impl 类动态 hook，返回伪造结果的已完成 Task）。GMS 类经目标包 classloader 解析。Fused 在 GMS 进程侧的原始计算不在本模块作用域内，目标进程读到的结果被替换 |
+| FusedLocation（GMS） | 已覆盖 | Task.getResult/addOnSuccessListener（基类+具体实现类动态 hook）、LocationResult.create/getLastLocation/getLocations/extractResult、LocationCallback 回调、FusedLocationProviderClient.getLastLocation/getCurrentLocation（工厂拦截后对 impl 类动态 hook，返回伪造结果的已完成 Task）；requestLocationUpdates 按请求 interval/maxUpdates 主动合成回调（真机修复，GMS 室内不送达时也不空等）。GMS 类经目标包 classloader 解析。Fused 在 GMS 进程侧的原始计算不在本模块作用域内，目标进程读到的结果被替换 |
 | isFromMockProvider | 已覆盖 | isFromMockProvider/isMock 均返回 false，验证 mock=false |
 | 坐标漂移 | 已覆盖 | ±约 55m 漂移，不钉死单点 |
 | 速度/方向/海拔 | 已覆盖 | speed 0.2–1.0 m/s、bearing 缓变、alt 约 38m，精度字段齐全 |
@@ -57,8 +57,8 @@
 | ICCID/IMSI/IMEI | 已覆盖 | 自洽假值（AT&T 段），不漏真值 |
 | VPN TRANSPORT_VPN 标志 | 已覆盖 | hasTransport(VPN)=false、NOT_VPN=true，真实 VPN 建立状态下验证 |
 | NetworkInfo 类型 | 已覆盖 | VPN 类型改报 WIFI/MOBILE |
-| 路由和 DNS | 已覆盖 | getLinkProperties 删 tun 路由、DNS 换 8.8.8.8/1.1.1.1、iface 名清洗；getAllNetworks 过滤 VPN 网络 |
-| 网卡枚举 tun 接口 | 已覆盖 | getNetworkInterfaces 过滤 tun/wg/ppp/tap/utun/vpn 名，getByName/getByIndex 同步；原生枚举为空时合成 lo+wlan0 |
+| 路由和 DNS | 已覆盖 | getLinkProperties 整表改写为画像路由（192.168.1.0/24 + 默认经 192.168.1.1，真机修复：只删 tun 路由会泄漏真实局域网）、LinkAddresses/DHCP 同步、DNS 换 8.8.8.8/1.1.1.1、iface 名清洗；getAllNetworks 过滤 VPN 网络 |
+| 网卡枚举 tun 接口 | 已覆盖 | getNetworkInterfaces 过滤 tun/wg/ppp/tap/utun/vpn 名，getByName/getByIndex 同步；守卫常驻安装，平台返回 null/空枚举时按 ConnectivityManager 重建（开关关时 tun0 仍可见，真机修复） |
 | native 读 /proc/net/route | 未覆盖 | Java hook 盖不住 native 层文件读取，如实标注此限制 |
 | Build 全字段 | 已覆盖 | 15 字段反射改写 + VERSION 三项 + TIME |
 | ro.product/ro.build 属性 | 已覆盖 | SystemProperties 读取路径同步改写 |
@@ -77,7 +77,7 @@
 | 信号强度 | 已覆盖 | SignalStrength 伪造，验证 level=4、dbm=-85；回调参数替换 |
 | 邻区列表 | 已覆盖 | 2 个 LTE 邻区 + 1 个 NR，不空 |
 | 贯穿：同一档案 | 已覆盖 | Whittier / America/Los_Angeles / AT&T 310410 / NETGEAR-5G / en-US / Pixel 9 Pro 同讲一个地方、同一台机器 |
-| 贯穿：开关独立完整透传 | 已覆盖 | 7 个开关默认全开，关掉一项不装该组 hook、完整透传原值 |
+| 贯穿：开关独立完整透传 | 已覆盖 | 7 个开关默认全开，关掉一项不装该组 hook、完整透传原值（网卡守卫除外：常驻但开关关时只修复平台 null 枚举、不改值，真机抽查通过） |
 | 贯穿：WebView UA | 已覆盖 | getDefaultUserAgent 与 WebSettings 实际 UA 均改写为 Pixel 9 Pro（保留真实 Chrome 版本号） |
 | 贯穿：Client Hints | 部分 | WebView 网络层 UA/Client Hints 由 Chromium native 读系统属性生成；Java hook 覆盖 Java API 读取路径，native 发出的请求头不在覆盖内，如实标注 |
 
@@ -103,8 +103,16 @@
 4. 屏幕分辨率保持真实（真机分辨率），与 Pixel 9 Pro 的 1344×2992 不一致；传感器列表与系统特性保持真实（仅清洗 Xiaomi 字样）。这是按既定取舍优先自洽。
 5. 模拟器为 API 35，真机为 Android 17（API 37 级别行为）；CellIdentity 等构造已用「无参构造+反射写字段」方式做跨版本兼容，但真机上仍需实测一轮确认无回归。
 
-## 真机安装待办（等用户点头后执行）
+## 真机验证（2026-12-13 晚，真机 / 部分 ROM 4 / Vector 3120）
 
-1. 装 `musemask.apk` 到手机，在 Vector 管理器启用，作用域勾 `com.facebook.aura`（主空间与 次级用户各一份）。
-2. 与 原定位模块 的分工：模块定位生效后，原定位模块 作用域里的 Muse 是否摘除由用户定，不擅自改手机配置。
-3. 装后用 Muse 实际读数复核七项（定位坐标、时区、SIM、VPN 痕迹、机型、Wi-Fi、基站），确认与模拟器一致。
+用户点头后在主屏执行五步：装模块+测试包 → 原定位模块 摘除 Muse（作用域只剩 Instagram/Threads，定位改由 musemask 接管）→ 基线截图 → Vector 启用并勾作用域 → 强停重开对读数、开真 VPN 查痕迹、抽查开关、看日志。证据在 `evidence/real-*.jpg`。
+
+- 基线真值：Asia/Shanghai、zh_CN、***、***、Wi-Fi ***、***、扫描 23 个。
+- 启用后读数与模拟器一致：Whittier 漂移坐标（acc 5–15m、mock=false、sats=11）、America/Los_Angeles + en_US、AT&T 310410 全套、Pixel 9 Pro/caiman 全字段、NETGEAR-5G + 4 个美式扫描、AT&T LTE 主小区+邻区+NR（rsrp 有抖动）、*** 真 VPN 开着时 hasTransportVPN=false、interfaces=lo,wlan0、两个 WebView UA 均为 Pixel 9 Pro（Chrome/160.0.8195.35）；Vector 日志 `hook failed` 计数 0。
+- 真机复验发现并已修复的 3 个问题：
+  1. **Fused 回调不送达**：室内 GMS 长时间不回回调。`requestLocationUpdates` 的 impl hook 现按请求 interval/maxUpdates 主动合成假 LocationResult 回调（首个约 300ms，removeLocationUpdates 时取消），真实送达仍走 LocationResult 替换。复验 fusedCallback 连续到达 Whittier 坐标。
+  2. **VPN 开关关闭时网卡枚举返回 null**：平台 `getNetworkInterfaces()` 在本机对普通 App 返回 null/空，调用方不判空会 NPE。网卡守卫改为常驻安装：开关开时过滤 VPN 接口，开关关时纯透传并把 null/空枚举按 ConnectivityManager 重建（lo、wlan0、tun0 均可见）。复验开关关时 interfaces=lo,wlan0,tun0，无 NPE。
+  3. **路由泄漏真实局域网**：LinkProperties 只删 tun 路由会留下真实 真实局域网网段 与网关 真实网关。现整表改写为画像路由（192.168.1.0/24 直连 + 0.0.0.0/0 经 192.168.1.1），LinkAddresses 与 DHCP 服务器同步改写。复验 routes=2 与画像一致。
+- 次级用户生效要点（踩坑记录）：模块须 `pm install-existing --user <id>` 装入次级用户，且 部分 ROM 在 system_server 重启时会清掉次级用户的模块安装记录——顺序必须是先重启 zygote/system_server 稳定后，再 install-existing 999，最后只重启 框架守护进程（不再重启 zygote）。`staticScope` 已改 false，作用域以 Vector 数据库行（主用户 + 次级用户 + 测试包）为准。复验日志：***、***、测试包三处均 `Loaded module com.an.musemask successfully`。
+- 手动起 框架守护进程 的环境要点：经 精简 shell root shell 直接跑 app_process 会因缺 BOOTCLASSPATH 等 init 环境静默 exit 0；须经 adb shell 的 su（adbd 环境齐全）跑 service.sh。框架守护进程 起来后再 `ctl.restart zygote` 让 bridge 注入 system_server，框架守护进程 本身可存活。
+- 诊断日志 `MuseMaskDiag` 已摘除，最终版已装回真机复验通过。
