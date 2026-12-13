@@ -235,9 +235,39 @@ public class MainActivity extends Activity {
                             .append(" identity=").append(c.getCellIdentity())
                             .append(" signal=").append(c.getCellSignalStrength())
                             .append('\n');
+                    if (c instanceof android.telephony.CellInfoLte) {
+                        android.telephony.CellIdentityLte id =
+                                ((android.telephony.CellInfoLte) c).getCellIdentity();
+                        sb.append("  lte ci=").append(id.getCi())
+                                .append(" pci=").append(id.getPci())
+                                .append(" tac=").append(id.getTac())
+                                .append(" earfcn=").append(id.getEarfcn())
+                                .append(" bands=").append(java.util.Arrays.toString(id.getBands()))
+                                .append('\n');
+                    } else if (c instanceof android.telephony.CellInfoNr) {
+                        android.telephony.CellIdentityNr id =
+                                (android.telephony.CellIdentityNr)
+                                        ((android.telephony.CellInfoNr) c).getCellIdentity();
+                        sb.append("  nr nci=").append(id.getNci())
+                                .append(" pci=").append(id.getPci())
+                                .append(" tac=").append(id.getTac())
+                                .append(" nrarfcn=").append(id.getNrarfcn())
+                                .append(" bands=").append(java.util.Arrays.toString(id.getBands()))
+                                .append('\n');
+                    }
                 }
             }
             sb.append("cellLocation=").append(tm2.getCellLocation()).append('\n');
+            for (String cn : new String[]{"android.telephony.CellIdentityLte",
+                    "android.telephony.CellIdentityNr",
+                    "android.telephony.CellIdentity"}) {
+                StringBuilder fb = new StringBuilder("fields ").append(cn).append('=');
+                for (java.lang.reflect.Field f : Class.forName(cn).getDeclaredFields()) {
+                    fb.append(f.getName()).append(':')
+                            .append(f.getType().getSimpleName()).append(' ');
+                }
+                sb.append(fb).append('\n');
+            }
         } catch (Throwable t) {
             sb.append("cell error: ").append(t).append('\n');
         }

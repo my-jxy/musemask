@@ -762,7 +762,10 @@ public class MuseMaskModule extends XposedModule {
                     fixed = "310410123456789";
                     break;
                 case "getLine1Number":
-                    fixed = "+15625550147";
+                    // Empty: many real US SIMs store no MSISDN, and an
+                    // absent number is less conspicuous than one from
+                    // the reserved fictional 555-01xx range.
+                    fixed = "";
                     break;
                 case "getVoiceMailNumber":
                 case "getGroupIdLevel1":
@@ -821,7 +824,7 @@ public class MuseMaskModule extends XposedModule {
             callBuilder(builderCls, builder, "setDisplayName", new Class<?>[]{CharSequence.class}, CARRIER);
             callBuilder(builderCls, builder, "setCarrierName", new Class<?>[]{CharSequence.class}, CARRIER);
             callBuilder(builderCls, builder, "setNumber", new Class<?>[]{String.class},
-                    "+15625550147");
+                    "");
             callBuilder(builderCls, builder, "setCountryIso", new Class<?>[]{String.class}, COUNTRY);
             try {
                 callBuilder(builderCls, builder, "setMccString", new Class<?>[]{String.class}, "310");
@@ -1322,12 +1325,12 @@ public class MuseMaskModule extends XposedModule {
             {"PRODUCT", "caiman"},
             {"BOARD", "caiman"},
             {"HARDWARE", "caiman"},
-            {"FINGERPRINT", "google/caiman/caiman:17/CP1A.260305.001/14567890:user/release-keys"},
-            {"DISPLAY", "CP1A.260305.001"},
-            {"ID", "CP1A.260305.001"},
+            {"FINGERPRINT", "google/caiman/caiman:17/CP1A.261105.001/15234781:user/release-keys"},
+            {"DISPLAY", "CP1A.261105.001"},
+            {"ID", "CP1A.261105.001"},
             {"TYPE", "user"},
             {"TAGS", "release-keys"},
-            {"BOOTLOADER", "ripcurrent-17.0-14567890"},
+            {"BOOTLOADER", "ripcurrent-17.0-15234781"},
             {"HOST", "abfarm-release-rbe-64-0001"},
             {"USER", "android-build"},
     };
@@ -1349,14 +1352,14 @@ public class MuseMaskModule extends XposedModule {
                 hookMethod(find(Build.class, "getRadioVersion"), chain -> RADIO_VERSION));
         safe("device.sysprops", this::hookSystemProperties);
         safe("device.version", () -> {
-            setStaticField(Build.VERSION.class, "SECURITY_PATCH", "2026-03-05");
+            setStaticField(Build.VERSION.class, "SECURITY_PATCH", "2026-11-05");
             setStaticField(Build.VERSION.class, "RELEASE", "17");
-            setStaticField(Build.VERSION.class, "INCREMENTAL", "14567890");
+            setStaticField(Build.VERSION.class, "INCREMENTAL", "15234781");
             setStaticField(Build.VERSION.class, "CODENAME", "REL");
             try {
                 Field timeField = Build.class.getDeclaredField("TIME");
                 timeField.setAccessible(true);
-                timeField.setLong(null, 1772668800000L); // 2026-03-05T00:00:00Z
+                timeField.setLong(null, 1793836800000L); // 2026-11-05T00:00:00Z
             } catch (Throwable t) {
                 mlog("MuseMask device TIME failed: " + t);
             }
@@ -1432,7 +1435,7 @@ public class MuseMaskModule extends XposedModule {
     }
 
     private static final String PIXEL_UA =
-            "Mozilla/5.0 (Linux; Android 17; Pixel 9 Pro Build/CP1A.260305.001; wv) "
+            "Mozilla/5.0 (Linux; Android 17; Pixel 9 Pro Build/CP1A.261105.001; wv) "
                     + "AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 "
                     + "Chrome/131.0.6778.39 Mobile Safari/537.36";
 
@@ -1441,7 +1444,7 @@ public class MuseMaskModule extends XposedModule {
         java.util.regex.Matcher m = java.util.regex.Pattern
                 .compile("Chrome/([0-9.]+)").matcher(ua);
         String chrome = m.find() ? m.group(1) : "131.0.6778.39";
-        return "Mozilla/5.0 (Linux; Android 17; Pixel 9 Pro Build/CP1A.260305.001; wv) "
+        return "Mozilla/5.0 (Linux; Android 17; Pixel 9 Pro Build/CP1A.261105.001; wv) "
                 + "AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 "
                 + "Chrome/" + chrome + " Mobile Safari/537.36";
     }
@@ -1480,15 +1483,15 @@ public class MuseMaskModule extends XposedModule {
         map.put("ro.product.board", "caiman");
         map.put("ro.hardware", "caiman");
         map.put("ro.build.fingerprint",
-                "google/caiman/caiman:17/CP1A.260305.001/14567890:user/release-keys");
-        map.put("ro.build.display.id", "CP1A.260305.001");
-        map.put("ro.build.id", "CP1A.260305.001");
+                "google/caiman/caiman:17/CP1A.261105.001/15234781:user/release-keys");
+        map.put("ro.build.display.id", "CP1A.261105.001");
+        map.put("ro.build.id", "CP1A.261105.001");
         map.put("ro.build.type", "user");
         map.put("ro.build.tags", "release-keys");
-        map.put("ro.bootloader", "ripcurrent-17.0-14567890");
-        map.put("ro.build.version.security_patch", "2026-03-05");
+        map.put("ro.bootloader", "ripcurrent-17.0-15234781");
+        map.put("ro.build.version.security_patch", "2026-11-05");
         map.put("ro.build.version.release", "17");
-        map.put("ro.build.version.incremental", "14567890");
+        map.put("ro.build.version.incremental", "15234781");
         map.put("ro.build.date.utc", "1772668800");
         map.put("gsm.version.baseband", RADIO_VERSION);
         installSyspropMap(sp, map);
@@ -1871,14 +1874,10 @@ public class MuseMaskModule extends XposedModule {
         addLteCell(out, 9876544, 211, 2050, -95, false);
         addLteCell(out, 9876550, 98, 600, -102, false);
         try {
-            Object idNr = makeCellIdentity("android.telephony.CellIdentityNr",
-                    new Object[][]{
-                            {"mNci", 123456789L}, {"mPci", 310}, {"mTac", 12345},
-                            {"mNrarfcn", 634080}, {"mNrArfcn", 634080}, {"mArfcn", 634080},
-                            {"mBands", new int[]{77}},
-                    });
+            Object idNr = makeNrIdentity(123456789L, 310, 12345, 634080, new int[]{77});
             Object ssNr = constructSignal("android.telephony.CellSignalStrengthNr",
                     new int[]{-82, -11, 14, -84, -12, 13});
+            setFieldDeepQuiet(ssNr, "mCsiCqiTableIndex", 1);
             Object nr = makeCellInfo("android.telephony.CellInfoNr", idNr, ssNr, false);
             out.add((CellInfo) nr);
         } catch (Throwable t) {
@@ -1892,20 +1891,84 @@ public class MuseMaskModule extends XposedModule {
     private void addLteCell(List<CellInfo> out, int ci, int pci, int earfcn, int rsrp,
                             boolean registered) {
         try {
-            Object idLte = makeCellIdentity("android.telephony.CellIdentityLte",
-                    new Object[][]{
-                            {"mCi", ci}, {"mPci", pci}, {"mTac", 12345},
-                            {"mEarfcn", earfcn}, {"mBands", new int[]{4}},
-                            {"mBandwidth", 20000},
-                    });
+            Object idLte = makeLteIdentity(ci, pci, 12345, earfcn, new int[]{4}, 20000);
             Object ssLte = constructSignal("android.telephony.CellSignalStrengthLte",
                     new int[]{-65, jitter(rsrp, 3), -10, 12, 12, 2});
+            setFieldDeepQuiet(ssLte, "mCqiTableIndex", 1);
             Object lte = makeCellInfo("android.telephony.CellInfoLte", idLte, ssLte, registered);
             out.add((CellInfo) lte);
         } catch (Throwable t) {
             Throwable cause = t instanceof java.lang.reflect.InvocationTargetException ite
                     ? ite.getCause() : t;
             mlog("MuseMask fake LTE cell failed: " + cause);
+        }
+    }
+
+    // Build CellIdentity objects through their real constructors:
+    // on Android 17 the identity fields (mCi/mPci/mTac/...) silently
+    // refuse reflective writes after no-arg construction, leaving
+    // UNAVAILABLE (2147483647) in place. Constructor parameter order
+    // is stable across API levels; fill args by type.
+    private Object makeLteIdentity(int ci, int pci, int tac, int earfcn,
+                                   int[] bands, int bandwidth) throws Throwable {
+        return constructIdentity("android.telephony.CellIdentityLte",
+                new int[]{ci, pci, tac, earfcn, bandwidth}, 0L, bands);
+    }
+
+    private Object makeNrIdentity(long nci, int pci, int tac, int nrarfcn,
+                                  int[] bands) throws Throwable {
+        return constructIdentity("android.telephony.CellIdentityNr",
+                new int[]{pci, tac, nrarfcn}, nci, bands);
+    }
+
+    private Object constructIdentity(String className, int[] ints, long longVal,
+                                     int[] bands) throws Throwable {
+        Class<?> cls = Class.forName(className);
+        java.lang.reflect.Constructor<?>[] ctors = cls.getDeclaredConstructors();
+        java.util.Arrays.sort(ctors, (a, b) ->
+                Integer.compare(b.getParameterCount(), a.getParameterCount()));
+        String[] strings = {"310", "410", CARRIER, CARRIER};
+        Throwable last = null;
+        for (java.lang.reflect.Constructor<?> ctor : ctors) {
+            Class<?>[] types = ctor.getParameterTypes();
+            if (types.length == 0) continue;
+            Object[] args = new Object[types.length];
+            int ii = 0, si = 0;
+            boolean ok = true;
+            for (int i = 0; i < types.length; i++) {
+                Class<?> t = types[i];
+                if (t == int.class) {
+                    if (ii >= ints.length) { ok = false; break; }
+                    args[i] = ints[ii++];
+                } else if (t == long.class) {
+                    args[i] = longVal;
+                } else if (t == int[].class) {
+                    args[i] = bands;
+                } else if (t == String.class) {
+                    args[i] = si < strings.length ? strings[si++] : CARRIER;
+                } else if (java.util.Collection.class.isAssignableFrom(t)) {
+                    args[i] = newPlmnSet();
+                } else {
+                    args[i] = null;
+                }
+            }
+            if (!ok) continue;
+            try {
+                ctor.setAccessible(true);
+                return ctor.newInstance(args);
+            } catch (Throwable t) {
+                last = t;
+            }
+        }
+        throw last != null ? last : new NoSuchMethodException(className);
+    }
+
+    private static Object newPlmnSet() {
+        try {
+            return Class.forName("android.util.ArraySet")
+                    .getDeclaredConstructor().newInstance();
+        } catch (Throwable t) {
+            return new java.util.HashSet<>();
         }
     }
 

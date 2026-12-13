@@ -129,3 +129,12 @@
 2. **Android 17 字段布局与旧 libcore 不同**：真机实测 `NetworkInterface` 字段为 `addrs:InetAddress[]`、`bindings:InterfaceAddress[]`、`childs:List`，`InterfaceAddress` 为 `address`/`broadcast:Inet4Address`/`maskLength:short`——此前按旧布局写 addrs/bindings 类型写反、maskLength 字段名写错，反射静默失败导致地址为空。已按真机布局修正（新旧字段名都写）。
 
 最终读数：`interfaces=lo,wlan0`、`byNameWlan0=192.168.1.47, idx=2`、`byIndexName=wlan0`、`byNameTun0=null`、`ifaceAddrs=1`，三个入口与枚举一致；Vector 日志 `hook failed` 计数 0。另：平台 `getByIndex(2)` 本身返回 null，已加回退从画像接口集按 index 作答。枚举重建现优先用真实接口对象（真实 index），与 getByName/getByIndex 的 index 天然一致。
+
+### ChatGPT 审查跟进（2026-12-13 22:33–22:47，虚拟屏）
+
+用户把读数给 ChatGPT 看后转回四条意见，逐条核实与处理（证据 `evidence/real-gptfix-verify-20261213.jpg`）：
+
+1. **手机号 555-0147 是虚构号段**——属实。已改为空字符串（getLine1Number 与 SubscriptionInfo number 均为空；真实美国 SIM 多不存 MSISDN，空号码比虚构号段更不显眼）。复验 `line1=` 为空。
+2. **基站 Cell ID 重复 2147483647**——实为信号 toString 里的 `cqiTableIndex=2147483647`（UNAVAILABLE）每条都有；CellIdentity 的 ci 字段在 Android 17 上反射写不进去（与网卡字段同类问题）。已改用 CellIdentityLte/Nr 真实构造器建身份（按参数类型填充、additionalPlmns 用 ArraySet），并把 LTE/NR 的 cqiTableIndex 设为 1。复验 getter 读数：ci=9876543/9876544/9876550、pci=210/211/98、tac=12345、earfcn=2050/600、NR nci=123456789，cqiTableIndex=1。注：Android 17 的 CellIdentityLte.toString 本身不打印 ci/pci/tac，须用 getter 核对。NR 邻区 timingAdvance 保持 UNAVAILABLE（真实邻区常见）。
+3. **VPN 状态 false**——模块本职，Java 层各入口已对齐；native 层限制见已知限制，不变。
+4. **安全补丁 2026-03-05 偏旧**——已刷到 2026-11-05，构建号同步 CP1A.261105.001、增量号 15234781、Build.TIME 与 UA/指纹/属性表全套对齐。复验 `versionPatch=2026-11-05`、UA Build/CP1A.261105.001。
