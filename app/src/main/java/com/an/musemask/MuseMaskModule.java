@@ -42,21 +42,26 @@ import io.github.libxposed.api.XposedModuleInterface;
 
 /**
  * Muse 伪装模块：定位 / 时区语言 / SIM / VPN 痕迹 / 机型 / Wi-Fi / 基站，
- * 七项共用一份「美国画像」档案，全部 Java 层 hook。
- * 固定口径：Whittier (33.965,-118.036)、America/Los_Angeles、AT&T 310410、
- * Pixel 9 Pro 美版、NETGEAR-5G。
+ * 七项共用一份可配置画像（ProfileCatalog 预设库 + 远程偏好 JSON），
+ * 全部 Java 层 hook。默认预设为美国洛杉矶，与早期固定口径一致。
  */
 public class MuseMaskModule extends XposedModule {
 
     private static final String TARGET_AURA = "com.facebook.aura";
     private static final String TARGET_TEST = "com.an.musemask.test";
+    // The module's own settings process is also a target so the
+    // built-in self-check reads the same spoofed values a scoped
+    // target app would read. The settings UI text is hardcoded
+    // Chinese and resource locale is never rewritten, so the
+    // interface stays Chinese (see hookTimeZoneLocale).
+    private static final String TARGET_SELF = "com.an.musemask";
 
-    private static final double BASE_LAT = 33.965;
-    private static final double BASE_LNG = -118.036;
-    private static final String TZ_ID = "America/Los_Angeles";
-    private static final String MCC_MNC = "310410";
-    private static final String CARRIER = "AT&T";
-    private static final String COUNTRY = "us";
+    private static volatile ProfileCatalog.Profile profile =
+            ProfileCatalog.defaultProfile();
+
+    private static ProfileCatalog.DevicePreset device() {
+        return profile.device();
+    }
 
     private ClassLoader appLoader;
 
@@ -75,12 +80,28 @@ public class MuseMaskModule extends XposedModule {
     @Override
     public void onPackageReady(XposedModuleInterface.PackageReadyParam param) {
         String pkg = param.getPackageName();
-        if (!TARGET_AURA.equals(pkg) && !TARGET_TEST.equals(pkg)) {
+        // onPackageReady also fires for packages merely loaded
+        // into a process (observed: com.miui.contentcatcher
+        // inside the settings process). Hooks are process-wide
+        // once installed, and the exit/signal reporters must
+        // attribute readings to the process's real app, so only
+        // the process's main package is handled here.
+        String mainPkg = mainPackageName();
+        if (mainPkg != null && !mainPkg.equals(pkg)) {
+            mlog("MuseMask skip loaded package " + pkg
+                    + " in process of " + mainPkg);
             return;
         }
+        // The framework only loads this module into scoped
+        // packages, so every package seen here is a target. The
+        // module's own settings process is included so the
+        // self-check reads spoofed values.
+        boolean isSelf = TARGET_SELF.equals(pkg);
         appLoader = param.getClassLoader();
         readConfig();
-        mlog("MuseMask active in " + pkg + " loc=" + cfgLoc + " tz=" + cfgTz
+        mlog("MuseMask active in " + pkg + " profile=" + profile.id
+                + " device=" + profile.devicePresetId
+                + " loc=" + cfgLoc + " tz=" + cfgTz
                 + " sim=" + cfgSim + " vpn=" + cfgVpn
                 + " device=" + cfgDevice + " wifi=" + cfgWifi + " cell=" + cfgCell);
         if (cfgLoc) safe("location", this::hookLocation);
@@ -98,6 +119,290 @@ public class MuseMaskModule extends XposedModule {
         if (cfgDevice) safe("mediadrm", this::hookMediaDrm);
         if (cfgWifi) safe("wifi", this::hookWifi);
         if (cfgCell) safe("cell", this::hookCell);
+        // Exit-IP readings must come from the target process: with
+        // per-app proxy routing, the module's own process may exit
+        // through a different country than the target app. The
+        // watcher only touches the network after the user presses
+        // "检测出口" in settings (a timestamp in remote prefs).
+        if (!isSelf) safe("exitIpWatcher", () -> startExitIpWatcher(pkg));
+        // Full-signal snapshot for the self-check fallback: when
+        // the framework has not injected the module's own
+        // process, the self-check page shows the newest target
+        // snapshot instead of unhooked real readings. One report
+        // per cold start, plus one when the user requests an
+        // exit refresh (throttled in sendSignalReport).
+        if (!isSelf) safe("signalReport", () -> scheduleSignalReport(pkg));
+        // Probe marker: the self-check probe process asks
+        // SystemProperties.get("musemask.probe"); answering "1"
+        // proves this process is actually covered by the hooks,
+        // so the settings page never presents unhooked readings
+        // as profile readings.
+        safe("probeMarker", this::hookProbeMarker);
+    }
+
+    private void hookProbeMarker() throws Throwable {
+        Class<?> sp = Class.forName("android.os.SystemProperties");
+        Method m = sp.getDeclaredMethod("get", String.class);
+        hookMethod(m, chain -> "musemask.probe".equals(chain.getArgs().get(0))
+                ? "1" : chain.proceed());
+    }
+
+    // ---------------- 出口 IP（目标进程内查询） ----------------
+
+    private static final String KEY_IP_REQUEST_TS = "ip_check_request_ts";
+    private static final String KEY_IP_ECHO_URL = "ip_echo_url";
+    private static final String KEY_IP_GEO_URL = "ip_geo_url";
+    private static final String DEFAULT_IP_ECHO_URL =
+            "https://api.ipify.org?format=json";
+    private static final String DEFAULT_IP_GEO_URL =
+            "https://ipapi.co/{ip}/json/";
+
+    private long exitIpHandledTs = 0;
+
+    private static boolean exitWatcherStarted = false;
+
+    private static boolean exitReceiverRegistered = false;
+
+    private void startExitIpWatcher(String pkg) {
+        if (exitWatcherStarted) return;
+        exitWatcherStarted = true;
+        android.os.Handler handler = new android.os.Handler(
+                android.os.Looper.getMainLooper());
+        Runnable[] loop = new Runnable[1];
+        loop[0] = () -> {
+            try {
+                // Remote prefs can be a per-process snapshot, so a
+                // long-lived target process may never see a fresh
+                // request timestamp. The settings page also sends an
+                // explicit broadcast; register a dynamic receiver for
+                // it (retried here until the app context exists).
+                registerExitCheckReceiver(pkg);
+                SharedPreferences p = getRemotePreferences("musemask");
+                long reqTs = p.getLong(KEY_IP_REQUEST_TS, 0);
+                if (reqTs > exitIpHandledTs) {
+                    exitIpHandledTs = reqTs;
+                    String echoUrl = p.getString(KEY_IP_ECHO_URL,
+                            DEFAULT_IP_ECHO_URL);
+                    String geoUrl = p.getString(KEY_IP_GEO_URL,
+                            DEFAULT_IP_GEO_URL);
+                    new Thread(() -> queryExitIp(pkg, echoUrl, geoUrl))
+                            .start();
+                }
+            } catch (Throwable ignored) {}
+            handler.postDelayed(loop[0], 5000);
+        };
+        handler.postDelayed(loop[0], 3000);
+    }
+
+    private void registerExitCheckReceiver(String pkg) {
+        if (exitReceiverRegistered) return;
+        try {
+            android.content.Context ctx = currentAppContext();
+            if (ctx == null) return;
+            android.content.BroadcastReceiver receiver =
+                    new android.content.BroadcastReceiver() {
+                        @Override
+                        public void onReceive(android.content.Context c,
+                                android.content.Intent intent) {
+                            long ts = intent.getLongExtra("ts", 0);
+                            if (ts <= exitIpHandledTs) return;
+                            exitIpHandledTs = ts;
+                            String echoUrl = intent.getStringExtra("echo");
+                            String geoUrl = intent.getStringExtra("geo");
+                            if (echoUrl == null || echoUrl.isEmpty()) {
+                                echoUrl = DEFAULT_IP_ECHO_URL;
+                            }
+                            if (geoUrl == null || geoUrl.isEmpty()) {
+                                geoUrl = DEFAULT_IP_GEO_URL;
+                            }
+                            String e = echoUrl;
+                            String g = geoUrl;
+                            new Thread(() -> queryExitIp(pkg, e, g)).start();
+                            // Piggyback a fresh signal snapshot so
+                            // the self-check fallback stays current
+                            // after profile changes.
+                            sendSignalReport(pkg, false);
+                        }
+                    };
+            android.content.IntentFilter filter =
+                    new android.content.IntentFilter(
+                            "com.an.musemask.EXIT_CHECK");
+            if (android.os.Build.VERSION.SDK_INT >= 33) {
+                ctx.registerReceiver(receiver, filter,
+                        android.content.Context.RECEIVER_EXPORTED);
+            } else {
+                ctx.registerReceiver(receiver, filter);
+            }
+            exitReceiverRegistered = true;
+        } catch (Throwable ignored) {}
+    }
+
+    private static volatile long lastSignalReportMs = 0;
+
+    private void scheduleSignalReport(String pkg) {
+        android.os.Handler handler = new android.os.Handler(
+                android.os.Looper.getMainLooper());
+        Runnable[] retry = new Runnable[1];
+        retry[0] = () -> {
+            if (currentAppContext() == null) {
+                handler.postDelayed(retry[0], 3000);
+                return;
+            }
+            // Give the location hooks a moment to settle before
+            // the snapshot reads them.
+            handler.postDelayed(() -> sendSignalReport(pkg, true), 5000);
+        };
+        handler.postDelayed(retry[0], 3000);
+    }
+
+    private void sendSignalReport(String pkg, boolean coldStart) {
+        long now = System.currentTimeMillis();
+        if (!coldStart && now - lastSignalReportMs < 60000) return;
+        lastSignalReportMs = now;
+        try {
+            android.content.Context ctx = currentAppContext();
+            if (ctx == null) return;
+            SignalCollector.collect(ctx, report -> {
+                try {
+                    android.content.Intent i = new android.content.Intent(
+                            "com.an.musemask.EXIT_READING");
+                    i.setComponent(new android.content.ComponentName(
+                            "com.an.musemask",
+                            "com.an.musemask.ExitReadingReceiver"));
+                    i.putExtra("signal_report", report.toString());
+                    ctx.sendBroadcast(i);
+                    mlog("MuseMask signalReport pkg=" + pkg
+                            + " hooked=" + report.optBoolean("hooked"));
+                } catch (Throwable t) {
+                    mlog("MuseMask signalReport failed: " + t);
+                }
+            });
+        } catch (Throwable ignored) {}
+    }
+
+    private static String mainPackageName() {
+        try {
+            Class<?> at = Class.forName("android.app.ActivityThread");
+            Object v = at.getMethod("currentPackageName").invoke(null);
+            return v instanceof String ? (String) v : null;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static android.content.Context currentAppContext() {
+        try {
+            Class<?> at = Class.forName("android.app.ActivityThread");
+            Object app = at.getMethod("currentApplication").invoke(null);
+            return (android.content.Context) app;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private void queryExitIp(String pkg, String echoUrl, String geoUrl) {
+        String ip = "";
+        String country = "";
+        try {
+            String echo = httpGet(echoUrl);
+            if (echo != null) {
+                ip = parseIp(echo);
+                country = parseCountry(echo);
+            }
+            // Fallback echo services: the configured one may be
+            // unreachable through the target app's proxy route
+            // (observed: ipify connect/SSL failures on real routes
+            // while ipinfo answered). Only used when the primary
+            // yields no IP; still one query per user request.
+            String[] fallbackEcho = {
+                    "https://ipinfo.io/json",
+                    "https://checkip.amazonaws.com"};
+            for (String fb : fallbackEcho) {
+                if (!ip.isEmpty()) break;
+                if (fb.equals(echoUrl)) continue;
+                String body = httpGet(fb);
+                if (body != null) {
+                    ip = parseIp(body);
+                    country = parseCountry(body);
+                }
+            }
+            if (!ip.isEmpty() && country.isEmpty() && geoUrl != null
+                    && !geoUrl.isEmpty()) {
+                String geo = httpGet(geoUrl.replace("{ip}", ip));
+                if (geo != null) country = parseCountry(geo);
+            }
+            if (!ip.isEmpty() && country.isEmpty()) {
+                String geo = httpGet("https://ipinfo.io/" + ip + "/json");
+                if (geo != null) country = parseCountry(geo);
+            }
+        } catch (Throwable ignored) {}
+        try {
+            org.json.JSONObject o = new org.json.JSONObject();
+            o.put("ip", ip);
+            o.put("country", country.toUpperCase(java.util.Locale.US));
+            o.put("ts", System.currentTimeMillis());
+            o.put("pkg", pkg);
+            // Remote prefs are read-only in hooked processes; report
+            // through the module app's provider instead.
+            android.content.Context ctx = currentAppContext();
+            if (ctx != null) {
+                android.content.Intent i = new android.content.Intent(
+                        "com.an.musemask.EXIT_READING");
+                i.setComponent(new android.content.ComponentName(
+                        "com.an.musemask",
+                        "com.an.musemask.ExitReadingReceiver"));
+                i.putExtra("reading", o.toString());
+                ctx.sendBroadcast(i);
+            }
+            mlog("MuseMask exitIp pkg=" + pkg + " ip=" + ip
+                    + " country=" + country);
+        } catch (Throwable t) {
+            mlog("MuseMask exitIp write failed: " + t);
+        }
+    }
+
+    private static String httpGet(String url) {
+        try {
+            java.net.HttpURLConnection conn = (java.net.HttpURLConnection)
+                    new java.net.URL(url).openConnection();
+            conn.setConnectTimeout(5000);
+            conn.setReadTimeout(5000);
+            conn.setRequestProperty("User-Agent", "musemask-exitcheck");
+            StringBuilder sb = new StringBuilder();
+            try (java.io.BufferedReader br = new java.io.BufferedReader(
+                    new java.io.InputStreamReader(conn.getInputStream()))) {
+                String line;
+                while ((line = br.readLine()) != null) sb.append(line);
+            }
+            return sb.toString();
+        } catch (Throwable t) {
+            android.util.Log.i("MuseMask", "exitIp http failed url=" + url + " err=" + t);
+            return null;
+        }
+    }
+
+    private static String parseIp(String body) {
+        try {
+            org.json.JSONObject o = new org.json.JSONObject(body);
+            String ip = o.optString("ip", o.optString("query", ""));
+            if (!ip.isEmpty()) return ip.trim();
+        } catch (Throwable ignored) {}
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("(\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3})")
+                .matcher(body);
+        return m.find() ? m.group(1) : "";
+    }
+
+    private static String parseCountry(String body) {
+        try {
+            org.json.JSONObject o = new org.json.JSONObject(body);
+            String cc = o.optString("country_code",
+                    o.optString("countryCode", ""));
+            if (cc.isEmpty()) cc = o.optString("country", "");
+            return cc.trim();
+        } catch (Throwable t) {
+            return "";
+        }
     }
 
     private void readConfig() {
@@ -110,6 +415,9 @@ public class MuseMaskModule extends XposedModule {
             cfgDevice = p.getBoolean("device", true);
             cfgWifi = p.getBoolean("wifi", true);
             cfgCell = p.getBoolean("cell", true);
+            profile = ProfileCatalog.fromJsonString(
+                    p.getString("profile_json", null));
+            resetWalkIfBaseChanged();
         } catch (Throwable t) {
             mlog("MuseMask readConfig failed, defaults on: " + t);
         }
@@ -138,8 +446,22 @@ public class MuseMaskModule extends XposedModule {
 
     // Slow random walk: position drifts with momentum so consecutive fixes,
     // reported speed and bearing all agree (speed = displacement / dt).
-    private static double walkLat = BASE_LAT;
-    private static double walkLng = BASE_LNG;
+    private static double walkLat = ProfileCatalog.US_LOS_ANGELES.lat;
+    private static double walkLng = ProfileCatalog.US_LOS_ANGELES.lng;
+    private static double walkBaseLat = walkLat;
+    private static double walkBaseLng = walkLng;
+
+    private static void resetWalkIfBaseChanged() {
+        if (walkBaseLat != profile.lat || walkBaseLng != profile.lng) {
+            walkBaseLat = profile.lat;
+            walkBaseLng = profile.lng;
+            walkLat = profile.lat;
+            walkLng = profile.lng;
+            walkVelLat = 0;
+            walkVelLng = 0;
+            walkAlt = profile.altitude;
+        }
+    }
     private static double walkVelLat = 0;   // m/s, north component
     private static double walkVelLng = 0;   // m/s, east component
     private static long walkLastMs = 0;
@@ -159,7 +481,7 @@ public class MuseMaskModule extends XposedModule {
         // stationary GPS jitter (few metres, near-zero speed); the
         // slow stroll resumes in the morning.
         java.time.ZonedDateTime laNow =
-                java.time.ZonedDateTime.now(java.time.ZoneId.of(TZ_ID));
+                java.time.ZonedDateTime.now(java.time.ZoneId.of(profile.tzId));
         int laHour = laNow.getHour();
         boolean night = laHour >= 23 || laHour < 6
                 || (laHour == 6 && laNow.getMinute() < 30);
@@ -178,15 +500,15 @@ public class MuseMaskModule extends XposedModule {
         double dLngM = walkVelLng * dt;
         double newLat = walkLat + dLatM / METERS_PER_DEG_LAT;
         double newLng = walkLng + dLngM
-                / (METERS_PER_DEG_LAT * Math.cos(Math.toRadians(BASE_LAT)));
+                / (METERS_PER_DEG_LAT * Math.cos(Math.toRadians(profile.lat)));
         // stay within the radius of the base point; steer back when drifting out
-        double distM = Math.hypot((newLat - BASE_LAT) * METERS_PER_DEG_LAT,
-                (newLng - BASE_LNG) * METERS_PER_DEG_LAT
-                        * Math.cos(Math.toRadians(BASE_LAT)));
+        double distM = Math.hypot((newLat - profile.lat) * METERS_PER_DEG_LAT,
+                (newLng - profile.lng) * METERS_PER_DEG_LAT
+                        * Math.cos(Math.toRadians(profile.lat)));
         if (distM > radiusM) {
-            walkVelLat = (BASE_LAT - walkLat) * METERS_PER_DEG_LAT * 0.02;
-            walkVelLng = (BASE_LNG - walkLng) * METERS_PER_DEG_LAT
-                    * Math.cos(Math.toRadians(BASE_LAT)) * 0.02;
+            walkVelLat = (profile.lat - walkLat) * METERS_PER_DEG_LAT * 0.02;
+            walkVelLng = (profile.lng - walkLng) * METERS_PER_DEG_LAT
+                    * Math.cos(Math.toRadians(profile.lat)) * 0.02;
             // The steer-back pull obeys the same speed cap, so the
             // night shrink does not produce a brisk "walk home".
             double pullSpeed = Math.hypot(walkVelLat, walkVelLng);
@@ -196,11 +518,11 @@ public class MuseMaskModule extends XposedModule {
             }
             newLat = walkLat + walkVelLat * dt / METERS_PER_DEG_LAT;
             newLng = walkLng + walkVelLng * dt
-                    / (METERS_PER_DEG_LAT * Math.cos(Math.toRadians(BASE_LAT)));
+                    / (METERS_PER_DEG_LAT * Math.cos(Math.toRadians(profile.lat)));
         }
         double dispM = Math.hypot((newLat - walkLat) * METERS_PER_DEG_LAT,
                 (newLng - walkLng) * METERS_PER_DEG_LAT
-                        * Math.cos(Math.toRadians(BASE_LAT)));
+                        * Math.cos(Math.toRadians(profile.lat)));
         walkLat = newLat;
         walkLng = newLng;
         if (dispM > 0.01) {
@@ -209,7 +531,8 @@ public class MuseMaskModule extends XposedModule {
             walkLastBearing = (float) ((brg + 360) % 360);
         }
         walkAlt += (Math.random() - 0.5) * (night ? 0.03 : 0.15);
-        walkAlt = Math.max(36.5, Math.min(39.5, walkAlt));
+        walkAlt = Math.max(profile.altitude - 1.5,
+                Math.min(profile.altitude + 1.5, walkAlt));
 
         Location l = new Location(provider != null ? provider : LocationManager.GPS_PROVIDER);
         l.setLatitude(walkLat);
@@ -718,9 +1041,9 @@ public class MuseMaskModule extends XposedModule {
     private void hookTimeZoneLocale() throws Throwable {
         safe("timezone.sysprops", this::hookTzSystemProperties);
         hookMethod(find(TimeZone.class, "getDefault"),
-                chain -> TimeZone.getTimeZone(TZ_ID));
+                chain -> TimeZone.getTimeZone(profile.tzId));
         hookMethod(find(ZoneId.class, "systemDefault"),
-                chain -> ZoneId.of(TZ_ID));
+                chain -> ZoneId.of(profile.tzId));
         // Caller-aware: React Native's I18nManager derives the JS
         // UI language from Locale.getDefault(), so returning en_US
         // to it flips RN screens (and server-generated activity
@@ -729,13 +1052,13 @@ public class MuseMaskModule extends XposedModule {
         // still gets en_US.
         hookMethod(find(Locale.class, "getDefault"), chain -> {
             if (isRnI18nCaller()) return chain.proceed();
-            return Locale.US;
+            return profile.locale();
         });
         try {
             hookMethod(find(Locale.class, "getDefault", Locale.Category.class),
                     chain -> {
                         if (isRnI18nCaller()) return chain.proceed();
-                        return Locale.US;
+                        return profile.locale();
                     });
         } catch (Throwable ignored) {
         }
@@ -745,7 +1068,7 @@ public class MuseMaskModule extends XposedModule {
                 if (isRnI18nCaller()) return chain.proceed();
                 try {
                     return localeListCls.getMethod("forLanguageTags", String.class)
-                            .invoke(null, "en-US");
+                            .invoke(null, profile.languageTag);
                 } catch (Throwable t) {
                     return chain.proceed();
                 }
@@ -755,7 +1078,7 @@ public class MuseMaskModule extends XposedModule {
             Class<?> icuTzCls = Class.forName("android.icu.util.TimeZone");
             hookMethod(icuTzCls.getMethod("getDefault"), chain -> {
                 try {
-                    return icuTzCls.getMethod("getTimeZone", String.class).invoke(null, TZ_ID);
+                    return icuTzCls.getMethod("getTimeZone", String.class).invoke(null, profile.tzId);
                 } catch (Throwable t) {
                     return chain.proceed();
                 }
@@ -789,15 +1112,15 @@ public class MuseMaskModule extends XposedModule {
             switch (m.getName()) {
                 case "getSimOperator":
                 case "getNetworkOperator":
-                    fixed = MCC_MNC;
+                    fixed = profile.carrier.mccMnc();
                     break;
                 case "getSimOperatorName":
                 case "getNetworkOperatorName":
-                    fixed = CARRIER;
+                    fixed = profile.carrier.name;
                     break;
                 case "getSimCountryIso":
                 case "getNetworkCountryIso":
-                    fixed = COUNTRY;
+                    fixed = profile.carrier.country;
                     break;
                 case "getSimState":
                     fixed = TelephonyManager.SIM_STATE_READY;
@@ -812,10 +1135,10 @@ public class MuseMaskModule extends XposedModule {
                     break;
                 case "getIccId":
                 case "getSimSerialNumber":
-                    fixed = "89014103211118510720";
+                    fixed = profile.carrier.iccid;
                     break;
                 case "getSubscriberId":
-                    fixed = "310410123456789";
+                    fixed = profile.carrier.imsi;
                     break;
                 case "getLine1Number":
                     // Empty: many real US SIMs store no MSISDN, and an
@@ -830,7 +1153,7 @@ public class MuseMaskModule extends XposedModule {
                     break;
                 case "getImei":
                 case "getDeviceId":
-                    fixed = "356938035643809";
+                    fixed = device().imei;
                     break;
                 default:
                     continue;
@@ -875,23 +1198,23 @@ public class MuseMaskModule extends XposedModule {
             Class<?> builderCls = Class.forName("android.telephony.SubscriptionInfo$Builder");
             Object builder = builderCls.getDeclaredConstructor().newInstance();
             callBuilder(builderCls, builder, "setId", new Class<?>[]{int.class}, 1);
-            callBuilder(builderCls, builder, "setIccId", new Class<?>[]{String.class}, "89014103211118510720");
+            callBuilder(builderCls, builder, "setIccId", new Class<?>[]{String.class}, profile.carrier.iccid);
             callBuilder(builderCls, builder, "setSimSlotIndex", new Class<?>[]{int.class}, 0);
-            callBuilder(builderCls, builder, "setDisplayName", new Class<?>[]{CharSequence.class}, CARRIER);
-            callBuilder(builderCls, builder, "setCarrierName", new Class<?>[]{CharSequence.class}, CARRIER);
+            callBuilder(builderCls, builder, "setDisplayName", new Class<?>[]{CharSequence.class}, profile.carrier.name);
+            callBuilder(builderCls, builder, "setCarrierName", new Class<?>[]{CharSequence.class}, profile.carrier.name);
             callBuilder(builderCls, builder, "setNumber", new Class<?>[]{String.class},
                     "");
-            callBuilder(builderCls, builder, "setCountryIso", new Class<?>[]{String.class}, COUNTRY);
+            callBuilder(builderCls, builder, "setCountryIso", new Class<?>[]{String.class}, profile.carrier.country);
             try {
-                callBuilder(builderCls, builder, "setMccString", new Class<?>[]{String.class}, "310");
-                callBuilder(builderCls, builder, "setMncString", new Class<?>[]{String.class}, "410");
+                callBuilder(builderCls, builder, "setMccString", new Class<?>[]{String.class}, profile.carrier.mcc);
+                callBuilder(builderCls, builder, "setMncString", new Class<?>[]{String.class}, profile.carrier.mnc);
             } catch (NoSuchMethodException e) {
                 try {
-                    callBuilder(builderCls, builder, "setMcc", new Class<?>[]{String.class}, "310");
-                    callBuilder(builderCls, builder, "setMnc", new Class<?>[]{String.class}, "410");
+                    callBuilder(builderCls, builder, "setMcc", new Class<?>[]{String.class}, profile.carrier.mcc);
+                    callBuilder(builderCls, builder, "setMnc", new Class<?>[]{String.class}, profile.carrier.mnc);
                 } catch (NoSuchMethodException e2) {
-                    callBuilder(builderCls, builder, "setMcc", new Class<?>[]{int.class}, 310);
-                    callBuilder(builderCls, builder, "setMnc", new Class<?>[]{int.class}, 410);
+                    callBuilder(builderCls, builder, "setMcc", new Class<?>[]{int.class}, Integer.parseInt(profile.carrier.mcc));
+                    callBuilder(builderCls, builder, "setMnc", new Class<?>[]{int.class}, Integer.parseInt(profile.carrier.mnc));
                 }
             }
             Object info = builderCls.getMethod("build").invoke(builder);
@@ -1642,31 +1965,13 @@ public class MuseMaskModule extends XposedModule {
         } catch (Throwable ignored) {}
     }
 
-    // ---------------- 机型（Pixel 9 Pro 美版） ----------------
-
-    private static final String RADIO_VERSION = "g5400c-240912-241104-B-12526952";
-
-    private static final String[][] DEVICE_FIELDS = {
-            {"MODEL", "Pixel 9 Pro"},
-            {"BRAND", "google"},
-            {"MANUFACTURER", "Google"},
-            {"DEVICE", "caiman"},
-            {"PRODUCT", "caiman"},
-            {"BOARD", "caiman"},
-            {"HARDWARE", "caiman"},
-            {"FINGERPRINT", "google/caiman/caiman:17/CP1A.261105.001/15234781:user/release-keys"},
-            {"DISPLAY", "CP1A.261105.001"},
-            {"ID", "CP1A.261105.001"},
-            {"TYPE", "user"},
-            {"TAGS", "release-keys"},
-            {"BOOTLOADER", "ripcurrent-17.0-15234781"},
-            {"HOST", "abfarm-release-rbe-64-0001"},
-            {"USER", "android-build"},
-    };
+    // ---------------- 机型（设备预设） ----------------
 
     private void hookDevice() throws Throwable {
+        ProfileCatalog.DevicePreset dev = device();
         int ok = 0;
-        for (String[] kv : DEVICE_FIELDS) {
+        java.util.List<String[]> fields = dev.fields();
+        for (String[] kv : fields) {
             try {
                 Field f = Build.class.getDeclaredField(kv[0]);
                 f.setAccessible(true);
@@ -1676,19 +1981,22 @@ public class MuseMaskModule extends XposedModule {
                 mlog("MuseMask device field " + kv[0] + " failed: " + t);
             }
         }
-        mlog("MuseMask device fields set: " + ok + "/" + DEVICE_FIELDS.length);
+        mlog("MuseMask device fields set: " + ok + "/" + fields.size()
+                + " preset=" + dev.id);
         safe("device.radioVersion", () ->
-                hookMethod(find(Build.class, "getRadioVersion"), chain -> RADIO_VERSION));
+                hookMethod(find(Build.class, "getRadioVersion"),
+                        chain -> device().radioVersion));
         safe("device.sysprops", this::hookSystemProperties);
         safe("device.version", () -> {
-            setStaticField(Build.VERSION.class, "SECURITY_PATCH", "2026-11-05");
-            setStaticField(Build.VERSION.class, "RELEASE", "17");
-            setStaticField(Build.VERSION.class, "INCREMENTAL", "15234781");
-            setStaticField(Build.VERSION.class, "CODENAME", "REL");
+            ProfileCatalog.DevicePreset d = device();
+            setStaticField(Build.VERSION.class, "SECURITY_PATCH", d.securityPatch);
+            setStaticField(Build.VERSION.class, "RELEASE", d.release);
+            setStaticField(Build.VERSION.class, "INCREMENTAL", d.incremental);
+            setStaticField(Build.VERSION.class, "CODENAME", d.codename);
             try {
                 Field timeField = Build.class.getDeclaredField("TIME");
                 timeField.setAccessible(true);
-                timeField.setLong(null, 1793836800000L); // 2026-11-05T00:00:00Z
+                timeField.setLong(null, d.buildTimeMs);
             } catch (Throwable t) {
                 mlog("MuseMask device TIME failed: " + t);
             }
@@ -1713,14 +2021,16 @@ public class MuseMaskModule extends XposedModule {
             hookMethod(sensorCls.getMethod("getVendor"), chain -> {
                 Object r = chain.proceed();
                 if (r instanceof String s && s.toLowerCase(Locale.US).contains("xiaomi")) {
-                    return "Google";
+                    return device().sensorVendor;
                 }
                 return r;
             });
             hookMethod(sensorCls.getMethod("getName"), chain -> {
                 Object r = chain.proceed();
                 if (r instanceof String s) {
-                    return s.replace("Xiaomi", "Google").replace("xiaomi", "google");
+                    String vendor = device().sensorVendor;
+                    return s.replace("Xiaomi", vendor)
+                            .replace("xiaomi", vendor.toLowerCase(Locale.US));
                 }
                 return r;
             });
@@ -1731,7 +2041,7 @@ public class MuseMaskModule extends XposedModule {
                     android.content.Context.class), chain -> {
                 Object r = chain.proceed();
                 if (r instanceof String ua) return rewriteUa(ua);
-                return PIXEL_UA;
+                return defaultUa();
             });
             // getUserAgentString is abstract on WebSettings; hook the concrete
             // implementation class returned by WebView.getSettings() instead.
@@ -1763,19 +2073,16 @@ public class MuseMaskModule extends XposedModule {
         }
     }
 
-    private static final String PIXEL_UA =
-            "Mozilla/5.0 (Linux; Android 17; Pixel 9 Pro Build/CP1A.261105.001; wv) "
-                    + "AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 "
-                    + "Chrome/131.0.6778.39 Mobile Safari/537.36";
+    private static String defaultUa() {
+        return device().userAgent("131.0.6778.39");
+    }
 
     private static String rewriteUa(String ua) {
-        // keep the real Chrome version, swap the device segment for the Pixel 9 Pro one
+        // keep the real Chrome version, swap the device segment
         java.util.regex.Matcher m = java.util.regex.Pattern
                 .compile("Chrome/([0-9.]+)").matcher(ua);
         String chrome = m.find() ? m.group(1) : "131.0.6778.39";
-        return "Mozilla/5.0 (Linux; Android 17; Pixel 9 Pro Build/CP1A.261105.001; wv) "
-                + "AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 "
-                + "Chrome/" + chrome + " Mobile Safari/537.36";
+        return device().userAgent(chrome);
     }
 
     private static void setStaticField(Class<?> cls, String name, Object value) {
@@ -1803,26 +2110,26 @@ public class MuseMaskModule extends XposedModule {
 
     private void hookSystemProperties() throws Throwable {
         Class<?> sp = Class.forName("android.os.SystemProperties");
+        ProfileCatalog.DevicePreset d = device();
         java.util.Map<String, String> map = new java.util.HashMap<>();
-        map.put("ro.product.model", "Pixel 9 Pro");
-        map.put("ro.product.brand", "google");
-        map.put("ro.product.manufacturer", "Google");
-        map.put("ro.product.device", "caiman");
-        map.put("ro.product.name", "caiman");
-        map.put("ro.product.board", "caiman");
-        map.put("ro.hardware", "caiman");
-        map.put("ro.build.fingerprint",
-                "google/caiman/caiman:17/CP1A.261105.001/15234781:user/release-keys");
-        map.put("ro.build.display.id", "CP1A.261105.001");
-        map.put("ro.build.id", "CP1A.261105.001");
-        map.put("ro.build.type", "user");
-        map.put("ro.build.tags", "release-keys");
-        map.put("ro.bootloader", "ripcurrent-17.0-15234781");
-        map.put("ro.build.version.security_patch", "2026-11-05");
-        map.put("ro.build.version.release", "17");
-        map.put("ro.build.version.incremental", "15234781");
-        map.put("ro.build.date.utc", "1772668800");
-        map.put("gsm.version.baseband", RADIO_VERSION);
+        map.put("ro.product.model", d.model);
+        map.put("ro.product.brand", d.brand);
+        map.put("ro.product.manufacturer", d.manufacturer);
+        map.put("ro.product.device", d.device);
+        map.put("ro.product.name", d.product);
+        map.put("ro.product.board", d.board);
+        map.put("ro.hardware", d.hardware);
+        map.put("ro.build.fingerprint", d.fingerprint);
+        map.put("ro.build.display.id", d.display);
+        map.put("ro.build.id", d.buildId);
+        map.put("ro.build.type", d.type);
+        map.put("ro.build.tags", d.tags);
+        if (d.bootloader != null) map.put("ro.bootloader", d.bootloader);
+        map.put("ro.build.version.security_patch", d.securityPatch);
+        map.put("ro.build.version.release", d.release);
+        map.put("ro.build.version.incremental", d.incremental);
+        map.put("ro.build.date.utc", String.valueOf(d.buildTimeMs / 1000));
+        map.put("gsm.version.baseband", d.radioVersion);
         installSyspropMap(sp, map);
     }
 
@@ -1831,11 +2138,12 @@ public class MuseMaskModule extends XposedModule {
     private void hookTzSystemProperties() throws Throwable {
         Class<?> sp = Class.forName("android.os.SystemProperties");
         java.util.Map<String, String> map = new java.util.HashMap<>();
-        map.put("persist.sys.timezone", TZ_ID);
-        map.put("ro.product.locale", "en-US");
-        map.put("persist.sys.locale", "en-US");
-        map.put("ro.product.locale.language", "en");
-        map.put("ro.product.locale.country", "US");
+        map.put("persist.sys.timezone", profile.tzId);
+        map.put("ro.product.locale", profile.languageTag);
+        map.put("persist.sys.locale", profile.languageTag);
+        map.put("ro.product.locale.language", profile.locale().getLanguage());
+        map.put("ro.product.locale.country",
+                profile.locale().getCountry().toUpperCase(Locale.US));
         installSyspropMap(sp, map);
     }
 
@@ -1856,13 +2164,11 @@ public class MuseMaskModule extends XposedModule {
 
     // ---------------- Wi-Fi ----------------
 
-    private static final String WIFI_SSID = "NETGEAR-5G";
-    private static final String WIFI_BSSID = "3c:37:86:12:34:56";
 
     private void hookWifi() throws Throwable {
         safe("wifi.info", () -> {
-            hookMethod(find(WifiInfo.class, "getSSID"), chain -> "\"" + WIFI_SSID + "\"");
-            hookMethod(find(WifiInfo.class, "getBSSID"), chain -> WIFI_BSSID);
+            hookMethod(find(WifiInfo.class, "getSSID"), chain -> "\"" + profile.wifiSsid + "\"");
+            hookMethod(find(WifiInfo.class, "getBSSID"), chain -> profile.wifiBssid);
             hookMethod(find(WifiInfo.class, "getRssi"), chain -> jitter(-52, 3));
             hookMethod(find(WifiInfo.class, "getLinkSpeed"), chain -> 866);
             hookMethod(find(WifiInfo.class, "getFrequency"), chain -> 5180);
@@ -1904,10 +2210,14 @@ public class MuseMaskModule extends XposedModule {
 
     private List<ScanResult> fakeScanResults() {
         List<ScanResult> out = new ArrayList<>();
-        out.add(makeScan(WIFI_SSID, WIFI_BSSID, jitter(-52, 3), 5180));
-        out.add(makeScan("xfinitywifi", "5c:35:3b:aa:10:22", jitter(-71, 3), 2437));
-        out.add(makeScan("ATT-WIFI-5G", "a4:2b:b0:77:9c:01", jitter(-78, 3), 5240));
-        out.add(makeScan("HomeWiFi", "8c:3b:ad:55:20:9e", jitter(-84, 3), 2412));
+        out.add(makeScan(profile.wifiSsid, profile.wifiBssid, jitter(-52, 3), 5180));
+        String[] bssids = {"5c:35:3b:aa:10:22", "a4:2b:b0:77:9c:01", "8c:3b:ad:55:20:9e"};
+        int[] levels = {-71, -78, -84};
+        int[] freqs = {2437, 5240, 2412};
+        for (int i = 0; i < profile.scanSsids.length && i < 3; i++) {
+            out.add(makeScan(profile.scanSsids[i], bssids[i],
+                    jitter(levels[i], 3), freqs[i]));
+        }
         return out;
     }
 
@@ -1943,7 +2253,7 @@ public class MuseMaskModule extends XposedModule {
         safe("cell.location", () -> {
             hookMethod(find(TelephonyManager.class, "getCellLocation"), chain -> {
                 GsmCellLocation loc = new GsmCellLocation();
-                loc.setLacAndCid(12345, 9876);
+                loc.setLacAndCid(profile.carrier.tac, 9876);
                 return loc;
             });
         });
@@ -2110,7 +2420,7 @@ public class MuseMaskModule extends XposedModule {
             } catch (Throwable ignored) {}
             try {
                 ssCls.getMethod("setOperatorName", String.class, String.class, String.class)
-                        .invoke(state, CARRIER, CARRIER, MCC_MNC);
+                        .invoke(state, profile.carrier.name, profile.carrier.name, profile.carrier.mccMnc());
             } catch (Throwable ignored) {}
             try {
                 ssCls.getMethod("setRoaming", boolean.class).invoke(state, false);
@@ -2199,11 +2509,15 @@ public class MuseMaskModule extends XposedModule {
 
     private List<CellInfo> fakeCellInfo() {
         List<CellInfo> out = new ArrayList<>();
-        addLteCell(out, 9876543, 210, 2050, -85, true);
-        addLteCell(out, 9876544, 211, 2050, -95, false);
-        addLteCell(out, 9876550, 98, 600, -102, false);
+        ProfileCatalog.Carrier c = profile.carrier;
+        int[] rsrps = {-85, -95, -102};
+        for (int i = 0; i < 3; i++) {
+            addLteCell(out, c.lteCi[i], c.ltePci[i], c.lteEarfcn[i],
+                    rsrps[i], i == 0, c.lteBands[i]);
+        }
         try {
-            Object idNr = makeNrIdentity(123456789L, 310, 12345, 634080, new int[]{77});
+            Object idNr = makeNrIdentity(c.nrNci, c.nrPci, c.tac, c.nrArfcn,
+                    new int[]{c.nrBand});
             Object ssNr = constructSignal("android.telephony.CellSignalStrengthNr",
                     new int[]{-82, -11, 14, -84, -12, 13});
             setFieldDeepQuiet(ssNr, "mCsiCqiTableIndex", 1);
@@ -2218,9 +2532,10 @@ public class MuseMaskModule extends XposedModule {
     }
 
     private void addLteCell(List<CellInfo> out, int ci, int pci, int earfcn, int rsrp,
-                            boolean registered) {
+                            boolean registered, int band) {
         try {
-            Object idLte = makeLteIdentity(ci, pci, 12345, earfcn, new int[]{4}, 20000);
+            Object idLte = makeLteIdentity(ci, pci, profile.carrier.tac, earfcn,
+                    new int[]{band}, 20000);
             Object ssLte = constructSignal("android.telephony.CellSignalStrengthLte",
                     new int[]{-65, jitter(rsrp, 3), -10, 12, 12, 2});
             setFieldDeepQuiet(ssLte, "mCqiTableIndex", 1);
@@ -2256,7 +2571,7 @@ public class MuseMaskModule extends XposedModule {
         java.lang.reflect.Constructor<?>[] ctors = cls.getDeclaredConstructors();
         java.util.Arrays.sort(ctors, (a, b) ->
                 Integer.compare(b.getParameterCount(), a.getParameterCount()));
-        String[] strings = {"310", "410", CARRIER, CARRIER};
+        String[] strings = {profile.carrier.mcc, profile.carrier.mnc, profile.carrier.name, profile.carrier.name};
         Throwable last = null;
         for (java.lang.reflect.Constructor<?> ctor : ctors) {
             Class<?>[] types = ctor.getParameterTypes();
@@ -2274,7 +2589,7 @@ public class MuseMaskModule extends XposedModule {
                 } else if (t == int[].class) {
                     args[i] = bands;
                 } else if (t == String.class) {
-                    args[i] = si < strings.length ? strings[si++] : CARRIER;
+                    args[i] = si < strings.length ? strings[si++] : profile.carrier.name;
                 } else if (java.util.Collection.class.isAssignableFrom(t)) {
                     args[i] = newPlmnSet();
                 } else {
@@ -2308,12 +2623,12 @@ public class MuseMaskModule extends XposedModule {
         java.lang.reflect.Constructor<?> ctor = cls.getDeclaredConstructor();
         ctor.setAccessible(true);
         Object id = ctor.newInstance();
-        setFieldDeepQuiet(id, "mMccStr", "310");
-        setFieldDeepQuiet(id, "mMncStr", "410");
-        setFieldDeepQuiet(id, "mMcc", 310);
-        setFieldDeepQuiet(id, "mMnc", 410);
-        setFieldDeepQuiet(id, "mAlphaLong", CARRIER);
-        setFieldDeepQuiet(id, "mAlphaShort", CARRIER);
+        setFieldDeepQuiet(id, "mMccStr", profile.carrier.mcc);
+        setFieldDeepQuiet(id, "mMncStr", profile.carrier.mnc);
+        setFieldDeepQuiet(id, "mMcc", Integer.parseInt(profile.carrier.mcc));
+        setFieldDeepQuiet(id, "mMnc", Integer.parseInt(profile.carrier.mnc));
+        setFieldDeepQuiet(id, "mAlphaLong", profile.carrier.name);
+        setFieldDeepQuiet(id, "mAlphaShort", profile.carrier.name);
         setFieldDeepQuiet(id, "mAdditionalPlmns", new java.util.HashSet<>());
         for (Object[] kv : extraFields) {
             setFieldDeepQuiet(id, (String) kv[0], kv[1]);
