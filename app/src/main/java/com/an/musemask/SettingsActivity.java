@@ -23,6 +23,13 @@ public class SettingsActivity extends Activity {
         root.setOrientation(LinearLayout.VERTICAL);
         int pad = (int) (16 * getResources().getDisplayMetrics().density);
         root.setPadding(pad, pad, pad, pad);
+        // Edge-to-edge is enforced on recent Android versions: keep the
+        // title clear of the status bar instead of sliding under the clock.
+        root.setOnApplyWindowInsetsListener((v, insets) -> {
+            int top = insets.getInsets(android.view.WindowInsets.Type.statusBars()).top;
+            v.setPadding(pad, pad + top, pad, pad);
+            return insets;
+        });
 
         TextView title = new TextView(this);
         title.setText("Muse 伪装");

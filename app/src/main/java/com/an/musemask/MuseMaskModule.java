@@ -150,24 +150,34 @@ public class MuseMaskModule extends XposedModule {
         long now = System.currentTimeMillis();
         double dt = walkLastMs == 0 ? 1.0 : Math.max(0.05, (now - walkLastMs) / 1000.0);
         walkLastMs = now;
+        // Night behaviour follows the profile timezone: a phone on a
+        // nightstand does not stroll in circles at 3 a.m. Between
+        // 23:00 and 06:30 Los Angeles time the walk collapses to
+        // stationary GPS jitter (few metres, near-zero speed); the
+        // slow stroll resumes in the morning.
+        int laHour = java.time.ZonedDateTime.now(java.time.ZoneId.of(TZ_ID)).getHour();
+        boolean night = laHour >= 23 || laHour < 6;
+        double speedCap = night ? 0.06 : 1.2;
+        double radiusM = night ? 12 : 80;
+        double kick = night ? 0.02 : 0.25;
         // velocity random walk with damping; cap at a slow stroll (1.2 m/s)
-        walkVelLat = walkVelLat * 0.85 + (Math.random() - 0.5) * 0.25;
-        walkVelLng = walkVelLng * 0.85 + (Math.random() - 0.5) * 0.25;
+        walkVelLat = walkVelLat * 0.85 + (Math.random() - 0.5) * kick;
+        walkVelLng = walkVelLng * 0.85 + (Math.random() - 0.5) * kick;
         double speedNow = Math.hypot(walkVelLat, walkVelLng);
-        if (speedNow > 1.2) {
-            walkVelLat *= 1.2 / speedNow;
-            walkVelLng *= 1.2 / speedNow;
+        if (speedNow > speedCap) {
+            walkVelLat *= speedCap / speedNow;
+            walkVelLng *= speedCap / speedNow;
         }
         double dLatM = walkVelLat * dt;
         double dLngM = walkVelLng * dt;
         double newLat = walkLat + dLatM / METERS_PER_DEG_LAT;
         double newLng = walkLng + dLngM
                 / (METERS_PER_DEG_LAT * Math.cos(Math.toRadians(BASE_LAT)));
-        // stay within ~80 m of the base point; steer back when drifting out
+        // stay within the radius of the base point; steer back when drifting out
         double distM = Math.hypot((newLat - BASE_LAT) * METERS_PER_DEG_LAT,
                 (newLng - BASE_LNG) * METERS_PER_DEG_LAT
                         * Math.cos(Math.toRadians(BASE_LAT)));
-        if (distM > 80) {
+        if (distM > radiusM) {
             walkVelLat = (BASE_LAT - walkLat) * METERS_PER_DEG_LAT * 0.02;
             walkVelLng = (BASE_LNG - walkLng) * METERS_PER_DEG_LAT
                     * Math.cos(Math.toRadians(BASE_LAT)) * 0.02;
@@ -185,7 +195,7 @@ public class MuseMaskModule extends XposedModule {
             double brg = Math.toDegrees(Math.atan2(walkVelLng, walkVelLat));
             walkLastBearing = (float) ((brg + 360) % 360);
         }
-        walkAlt += (Math.random() - 0.5) * 0.15;
+        walkAlt += (Math.random() - 0.5) * (night ? 0.03 : 0.15);
         walkAlt = Math.max(36.5, Math.min(39.5, walkAlt));
 
         Location l = new Location(provider != null ? provider : LocationManager.GPS_PROVIDER);
