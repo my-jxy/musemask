@@ -8,3 +8,5 @@ local.properties
 keystore.properties
 *.keystore
 *.jks
+evidence-v2/
+hypergreeze-analysis/

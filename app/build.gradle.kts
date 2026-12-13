@@ -16,7 +16,12 @@ if (keystorePropsFile.exists()) {
 
 android {
     namespace = "com.an.musemask"
-    compileSdk = 37
+    // Miuix 0.9.5-rc05 requires compiling against API 37.2.
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 2
+        }
+    }
 
     defaultConfig {
         applicationId = "com.an.musemask"
@@ -70,7 +75,17 @@ dependencies {
     // (HyperOS design language, Apache-2.0). The hook layer stays
     // plain Java and talks to the UI through remote preferences.
     implementation("androidx.activity:activity-compose:1.13.0")
-    implementation("top.yukonga.miuix.kmp:miuix-ui:0.9.4")
-    implementation("top.yukonga.miuix.kmp:miuix-preference:0.9.4")
-    implementation("top.yukonga.miuix.kmp:miuix-icons:0.9.4")
+    // Miuix 0.9.5-rc05 with the glass stack (miuix-blur / glass /
+    // squircle / material / icons-symbol), the same set HyperGreeze
+    // ships, so the floating glass navigation and glass top bar
+    // match its parameters by construction. Blur needs
+    // RuntimeShader (API 33+); below that the glass components fall
+    // back to opaque fills (backdrop = null) and nothing crashes.
+    implementation("top.yukonga.miuix.kmp:miuix-ui-android:0.9.5-rc05")
+    implementation("top.yukonga.miuix.kmp:miuix-preference-android:0.9.5-rc05")
+    implementation("top.yukonga.miuix.kmp:miuix-icons-symbol-android:0.9.5-rc05")
+    implementation("top.yukonga.miuix.kmp:miuix-material-android:0.9.5-rc05")
+    implementation("top.yukonga.miuix.kmp:miuix-blur-android:0.9.5-rc05")
+    implementation("top.yukonga.miuix.kmp:miuix-squircle-android:0.9.5-rc05")
+    implementation("top.yukonga.miuix.kmp:miuix-glass-android:0.9.5-rc05")
 }

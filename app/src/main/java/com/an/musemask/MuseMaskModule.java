@@ -72,6 +72,7 @@ public class MuseMaskModule extends XposedModule {
     private boolean cfgDevice = true;
     private boolean cfgWifi = true;
     private boolean cfgCell = true;
+    private boolean cfgWidevine = true;
 
     private void mlog(String msg) {
         log(android.util.Log.INFO, "MuseMask", msg);
@@ -114,9 +115,10 @@ public class MuseMaskModule extends XposedModule {
         safe("vpn.interfacesGuard", this::hookNetworkInterfacesGuard);
         if (cfgVpn) safe("vpn", this::hookVpn);
         if (cfgDevice) safe("device", this::hookDevice);
-        // Widevine L1 is part of the device profile (the Pixel 9 Pro
-        // ships an L1 CDM), so it rides the device switch.
-        if (cfgDevice) safe("mediadrm", this::hookMediaDrm);
+        // Widevine L1 has its own switch (default on, matching the
+        // device profile's L1 CDM); it used to ride the device
+        // switch, and the default keeps that behaviour.
+        if (cfgWidevine) safe("mediadrm", this::hookMediaDrm);
         if (cfgWifi) safe("wifi", this::hookWifi);
         if (cfgCell) safe("cell", this::hookCell);
         // Exit-IP readings must come from the target process: with
@@ -150,6 +152,7 @@ public class MuseMaskModule extends XposedModule {
     // ---------------- 出口 IP（目标进程内查询） ----------------
 
     private static final String KEY_IP_REQUEST_TS = "ip_check_request_ts";
+    private static final String KEY_IP_CHECK_ENABLED = "ip_check_enabled";
     private static final String KEY_IP_ECHO_URL = "ip_echo_url";
     private static final String KEY_IP_GEO_URL = "ip_geo_url";
     private static final String DEFAULT_IP_ECHO_URL =
@@ -181,12 +184,17 @@ public class MuseMaskModule extends XposedModule {
                 long reqTs = p.getLong(KEY_IP_REQUEST_TS, 0);
                 if (reqTs > exitIpHandledTs) {
                     exitIpHandledTs = reqTs;
-                    String echoUrl = p.getString(KEY_IP_ECHO_URL,
-                            DEFAULT_IP_ECHO_URL);
-                    String geoUrl = p.getString(KEY_IP_GEO_URL,
-                            DEFAULT_IP_GEO_URL);
-                    new Thread(() -> queryExitIp(pkg, echoUrl, geoUrl))
-                            .start();
+                    // The settings page can switch exit-IP checks
+                    // off entirely; a request made while off is
+                    // consumed without querying.
+                    if (p.getBoolean(KEY_IP_CHECK_ENABLED, true)) {
+                        String echoUrl = p.getString(KEY_IP_ECHO_URL,
+                                DEFAULT_IP_ECHO_URL);
+                        String geoUrl = p.getString(KEY_IP_GEO_URL,
+                                DEFAULT_IP_GEO_URL);
+                        new Thread(() -> queryExitIp(pkg, echoUrl, geoUrl))
+                                .start();
+                    }
                 }
             } catch (Throwable ignored) {}
             handler.postDelayed(loop[0], 5000);
@@ -207,6 +215,12 @@ public class MuseMaskModule extends XposedModule {
                             long ts = intent.getLongExtra("ts", 0);
                             if (ts <= exitIpHandledTs) return;
                             exitIpHandledTs = ts;
+                            try {
+                                if (!getRemotePreferences("musemask")
+                                        .getBoolean(KEY_IP_CHECK_ENABLED, true)) {
+                                    return;
+                                }
+                            } catch (Throwable ignored) {}
                             String echoUrl = intent.getStringExtra("echo");
                             String geoUrl = intent.getStringExtra("geo");
                             if (echoUrl == null || echoUrl.isEmpty()) {
@@ -415,6 +429,7 @@ public class MuseMaskModule extends XposedModule {
             cfgDevice = p.getBoolean("device", true);
             cfgWifi = p.getBoolean("wifi", true);
             cfgCell = p.getBoolean("cell", true);
+            cfgWidevine = p.getBoolean("widevine", true);
             profile = ProfileCatalog.fromJsonString(
                     p.getString("profile_json", null));
             resetWalkIfBaseChanged();

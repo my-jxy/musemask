@@ -1,5 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- Miuix's blur/glass libraries declare minSdk 33 (they use
+         RuntimeShader). The UI only enables glass sampling where
+         isRuntimeShaderSupported() is true and renders opaque
+         below that, so the app keeps minSdk 26. -->
+    <uses-sdk tools:overrideLibrary="top.yukonga.miuix.kmp.blur,top.yukonga.miuix.kmp.glass,top.yukonga.miuix.kmp.material,top.yukonga.miuix.kmp.squircle" />
 
     <!-- Self-check probes read the same signals a scoped target
          app reads; permissions are requested when the user runs
@@ -28,11 +35,25 @@
         <activity
             android:name=".SettingsActivity"
             android:exported="true">
+            <!-- Framework managers open module settings through
+                 this category; the desktop entry lives on the
+                 alias below so the settings page can hide the
+                 launcher icon without breaking that route. -->
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="de.robv.android.xposed.category.MODULE_SETTINGS" />
+            </intent-filter>
+        </activity>
+        <activity-alias
+            android:name=".LauncherAlias"
+            android:targetActivity=".SettingsActivity"
+            android:exported="true"
+            android:label="Muse 伪装">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-        </activity>
+        </activity-alias>
         <receiver
             android:name=".ExitReadingReceiver"
             android:exported="true">
