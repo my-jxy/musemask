@@ -5,7 +5,7 @@
 
 ## 是什么
 
-替代崩溃的 Opusetta、专为 Muse 应用写的 LSPosed 伪装模块。Java-only（避开 Opusetta 的 native JNI 坑），libxposed API 102，静态作用域只含 `com.facebook.aura`（外加测试包 `com.an.musemask.test`，真机上无此包、无害）。七项伪装各有独立开关（模块设置页 7 个开关，remote preferences 组 `musemask`，键 loc/tz/sim/vpn/device/wifi/cell，默认全开；关掉一项即完整透传原值）。每个 hook 独立 try/catch，单个失败不拖垮模块。
+替代崩溃的 Opusetta、专为 Muse 应用写的 LSPosed 伪装模块。Java-only（避开 Opusetta 的 native JNI 坑），libxposed API 102，动态作用域（staticScope=false，作用域以 Vector 数据库行为准：`com.facebook.aura` user0 + 次级用户，外加测试包 `com.an.musemask.test`）。七项伪装各有独立开关（模块设置页 7 个开关，remote preferences 组 `musemask`，键 loc/tz/sim/vpn/device/wifi/cell，默认全开；关掉一项即完整透传原值）。每个 hook 独立 try/catch，单个失败不拖垮模块。
 
 ## 固定伪装口径（一份「美国画像」档案，七项共用）
 
@@ -116,3 +116,7 @@
 - 次级用户生效要点（踩坑记录）：模块须 `pm install-existing --user <id>` 装入次级用户，且 部分 ROM 在 system_server 重启时会清掉次级用户的模块安装记录——顺序必须是先重启 zygote/system_server 稳定后，再 install-existing 999，最后只重启 框架守护进程（不再重启 zygote）。`staticScope` 已改 false，作用域以 Vector 数据库行（主用户 + 次级用户 + 测试包）为准。复验日志：***、***、测试包三处均 `Loaded module com.an.musemask successfully`。
 - 手动起 框架守护进程 的环境要点：经 精简 shell root shell 直接跑 app_process 会因缺 BOOTCLASSPATH 等 init 环境静默 exit 0；须经 adb shell 的 su（adbd 环境齐全）跑 service.sh。框架守护进程 起来后再 `ctl.restart zygote` 让 bridge 注入 system_server，框架守护进程 本身可存活。
 - 诊断日志 `MuseMaskDiag` 已摘除，最终版已装回真机复验通过。
+
+## 独立审查审查（真机修复版 3f0996d，2026-12-13 晚）
+
+总体判断：可继续用，三处修复都站得住。逐条：Fused 合成回调通过（小注：合成计数到顶后 map 条目不清的小泄漏，已修复为到顶即移除条目）；网卡守卫常驻通过（待确认 getByName/getByIndex 与枚举重建是否一致——已给两个入口同样的画像待遇：开关开时从同一画像接口集作答，wlan0 返回画像地址、tun 名返回 null、index 与枚举一致，待装机复验）；路由整表改写通过（蜂窝场景与纯 v4 取舍可接受）。附带：本节上方「是什么」的作用域措辞已对齐动态作用域；仓库默认分支 main 已与 master 同步。

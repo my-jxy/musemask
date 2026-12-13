@@ -486,7 +486,11 @@ public class MuseMaskModule extends XposedModule {
         Runnable task = new Runnable() {
             @Override
             public void run() {
-                if (delivered[0] >= max) return;
+                if (delivered[0] >= max) {
+                    syntheticHandlers.remove(cb);
+                    syntheticTasks.remove(cb);
+                    return;
+                }
                 try {
                     Class<?> resultCls = gmsClass(
                             "com.google.android.gms.location.LocationResult");
@@ -506,7 +510,14 @@ public class MuseMaskModule extends XposedModule {
                     return;
                 }
                 delivered[0]++;
-                if (delivered[0] < max) handler.postDelayed(this, interval);
+                if (delivered[0] < max) {
+                    handler.postDelayed(this, interval);
+                } else {
+                    // Done: drop the bookkeeping entries so a finished
+                    // registration does not retain its callback.
+                    syntheticHandlers.remove(cb);
+                    syntheticTasks.remove(cb);
+                }
             }
         };
         syntheticHandlers.put(cb, handler);
@@ -880,19 +891,51 @@ public class MuseMaskModule extends XposedModule {
                 return java.util.Collections.enumeration(new ArrayList<>());
             }
         });
+        // getByName/getByIndex must agree with the enumeration above:
+        // with cfgVpn on, answer from the same profile interface set
+        // (lo/wlan0/eth0 with profile addresses) instead of letting the
+        // platform hand back the real wlan0 with its LAN address.
         hookMethod(niCls.getMethod("getByName", String.class), chain -> {
             String name = (String) chain.getArgs().get(0);
-            if (cfgVpn && isVpnInterfaceName(name)) return null;
-            return chain.proceed();
+            if (!cfgVpn) return chain.proceed();
+            if (isVpnInterfaceName(name)) return null;
+            try {
+                return findProfileInterface(niCls, name, -1);
+            } catch (Throwable t) {
+                mlog("MuseMask vpn.getByName profile failed: " + t);
+                return chain.proceed();
+            }
         });
         hookMethod(niCls.getMethod("getByIndex", int.class), chain -> {
-            Object result = chain.proceed();
-            if (cfgVpn && result != null) {
-                String name = (String) niCls.getMethod("getName").invoke(result);
-                if (isVpnInterfaceName(name)) return null;
+            int index = (Integer) chain.getArgs().get(0);
+            if (!cfgVpn) return chain.proceed();
+            try {
+                return findProfileInterface(niCls, null, index);
+            } catch (Throwable t) {
+                mlog("MuseMask vpn.getByIndex profile failed: " + t);
+                return chain.proceed();
             }
-            return result;
         });
+    }
+
+    // The profile interface set shared by the enumeration rebuild and
+    // the getByName/getByIndex answers, so all three entry points
+    // describe the same interfaces with the same addresses/indexes.
+    private Object findProfileInterface(Class<?> niCls, String name, int index)
+            throws Throwable {
+        List<Object> built = buildInterfacesFromConnectivity(niCls);
+        if (built.isEmpty()) built = synthesizeInterfaces(niCls);
+        for (Object ni : built) {
+            if (name != null
+                    && name.equals(niCls.getMethod("getName").invoke(ni))) {
+                return ni;
+            }
+            if (index > 0
+                    && (Integer) niCls.getMethod("getIndex").invoke(ni) == index) {
+                return ni;
+            }
+        }
+        return null;
     }
 
     private List<Object> buildInterfacesFromConnectivity(Class<?> niCls) {

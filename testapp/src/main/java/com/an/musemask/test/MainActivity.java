@@ -309,6 +309,33 @@ public class MainActivity extends Activity {
         }
 
         try {
+            java.net.NetworkInterface byName =
+                    java.net.NetworkInterface.getByName("wlan0");
+            String addrs = "null";
+            int idx = -1;
+            if (byName != null) {
+                idx = byName.getIndex();
+                StringBuilder ab = new StringBuilder();
+                java.util.Enumeration<java.net.InetAddress> ae =
+                        byName.getInetAddresses();
+                while (ae.hasMoreElements()) {
+                    ab.append(ae.nextElement().getHostAddress()).append(',');
+                }
+                addrs = ab.toString();
+            }
+            sb.append("byNameWlan0=").append(addrs)
+                    .append(" idx=").append(idx).append('\n');
+            java.net.NetworkInterface byIndex = idx > 0
+                    ? java.net.NetworkInterface.getByIndex(idx) : null;
+            sb.append("byIndexName=").append(
+                    byIndex == null ? "null" : byIndex.getName()).append('\n');
+            sb.append("byNameTun0=").append(
+                    java.net.NetworkInterface.getByName("tun0")).append('\n');
+        } catch (Throwable t) {
+            sb.append("byName error: ").append(t).append('\n');
+        }
+
+        try {
             sb.append("webviewUA=").append(
                     android.webkit.WebSettings.getDefaultUserAgent(this)).append('\n');
             android.webkit.WebView wv = new android.webkit.WebView(this);
