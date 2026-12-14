@@ -70,8 +70,20 @@ final class SignalCollector {
 
     /** True when this process is covered by the musemask hooks. */
     static boolean isHooked() {
-        String key = probeKey;
-        if (key == null) return false;
+        return isHooked(probeKey);
+    }
+
+    /**
+     * Probe with an explicitly supplied key. The settings UI
+     * must use this form: when the framework injects the module
+     * into the module's own process, SignalCollector is loaded
+     * twice (module classloader and app classloader), so the
+     * static probeKey the module side sets is invisible to the
+     * app side. The app reads the key from remote prefs (it
+     * generated it) and passes it in.
+     */
+    static boolean isHooked(String key) {
+        if (key == null || key.isEmpty()) return false;
         try {
             Class<?> sp = Class.forName("android.os.SystemProperties");
             Method m = sp.getMethod("get", String.class);

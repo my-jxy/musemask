@@ -509,12 +509,28 @@ class SettingsActivity : ComponentActivity() {
         selfScoped = scope.contains(packageName)
         refreshSelfStatus()
         Log.i(TAG, "scope=$scope selfScoped=$selfScoped selfHooked=" +
-                SignalCollector.isHooked())
+                selfHooked())
+    }
+
+    // The module injects into this process through its own
+    // classloader, so the module-side static probe key is not
+    // visible here; read the key from remote prefs (this app
+    // generated it) and probe with it directly.
+    private fun selfHooked(): Boolean {
+        val key = try {
+            prefs?.getString(KEY_PROBE_KEY, "") ?: ""
+        } catch (t: Throwable) {
+            ""
+        }
+        // Also seed this process copy's static so collect()'s
+        // report.hooked reads correctly.
+        if (key.isNotEmpty()) SignalCollector.setProbeKey(key)
+        return SignalCollector.isHooked(key)
     }
 
     private fun refreshSelfStatus() {
         when {
-            SignalCollector.isHooked() -> {
+            selfHooked() -> {
                 selfText = "已注入自身进程，主页现读即目标应用会读到的伪装值"
                 selfOk = true
             }
@@ -726,7 +742,7 @@ class SettingsActivity : ComponentActivity() {
 
     private fun runSelfCheck() {
         if (checking) return
-        if (SignalCollector.isHooked()) {
+        if (selfHooked()) {
             // Own process is injected: read live spoofed values
             // here. Location/phone permissions gate some rows.
             val missing = listOf(
