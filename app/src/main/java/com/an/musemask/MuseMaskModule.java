@@ -285,7 +285,7 @@ public class MuseMaskModule extends XposedModule {
                                 String sender = null;
                                 try {
                                     Object v = getClass()
-                                            .getMethod("getSendingPackage")
+                                            .getMethod("getSentFromPackage")
                                             .invoke(this);
                                     if (v instanceof String) sender = (String) v;
                                 } catch (Throwable ignored) {}
