@@ -272,28 +272,55 @@ public class MuseMaskModule extends XposedModule {
                         @Override
                         public void onReceive(android.content.Context c,
                                 android.content.Intent intent) {
-                            // Authenticate the sender. On API 34+
-                            // the system reports the sending
-                            // package; it must be the module app.
-                            // On every API level the broadcast
-                            // must carry the per-install channel
-                            // token from remote prefs (readable
-                            // only by the module and hooked
-                            // processes). Anything else is dropped
-                            // without touching handled state.
+                            // Sender authentication. Measured on
+                            // HyperOS 4 / Android 17 (2026-12-14):
+                            // getSentFromPackage() returns null
+                            // for this dynamically registered
+                            // receiver for every sender kind (the
+                            // settings app, a third-party app,
+                            // shell), via direct call and via
+                            // reflection, with no exception. The
+                            // framework simply does not populate
+                            // the sender here, so a null sender
+                            // cannot be treated as forgery.
+                            // Policy: a non-null sender must be
+                            // the module app; a null sender falls
+                            // through to the token check, which
+                            // is the real gate. The token is a
+                            // per-install random value held in
+                            // module remote prefs, readable only
+                            // by the module app and hooked target
+                            // processes, so a third-party app
+                            // cannot mint a valid nudge. Every
+                            // rejection logs its reason so a
+                            // silent drop stays distinguishable
+                            // from a dead broadcast path.
+                            String sender = null;
                             if (android.os.Build.VERSION.SDK_INT >= 34) {
-                                String sender = null;
                                 try {
-                                    Object v = getClass()
-                                            .getMethod("getSentFromPackage")
-                                            .invoke(this);
-                                    if (v instanceof String) sender = (String) v;
-                                } catch (Throwable ignored) {}
-                                if (!MODULE_PACKAGE.equals(sender)) return;
+                                    sender = getSentFromPackage();
+                                } catch (Throwable t) {
+                                    mlog("MuseMask exitCheck sender"
+                                            + " read failed: " + t);
+                                }
+                            }
+                            mlog("MuseMask exitCheck recv sdk="
+                                    + android.os.Build.VERSION.SDK_INT
+                                    + " sender=" + sender);
+                            if (sender != null
+                                    && !MODULE_PACKAGE.equals(sender)) {
+                                mlog("MuseMask exitCheck reject"
+                                        + " sender-mismatch sender="
+                                        + sender);
+                                return;
                             }
                             String token = channelToken();
                             String given = intent.getStringExtra(EXTRA_TOKEN);
                             if (token.isEmpty() || !token.equals(given)) {
+                                mlog("MuseMask exitCheck reject"
+                                        + " token-mismatch storedLen="
+                                        + token.length() + " givenLen="
+                                        + (given == null ? -1 : given.length()));
                                 return;
                             }
                             long now = System.currentTimeMillis();
@@ -302,8 +329,19 @@ public class MuseMaskModule extends XposedModule {
                             // they cannot suppress later requests;
                             // expiry is judged by local receive
                             // time, never by the payload clock.
-                            if (ts > now + 120000) return;
-                            if (ts <= exitIpHandledTs) return;
+                            if (ts > now + 120000) {
+                                mlog("MuseMask exitCheck reject future-ts"
+                                        + " ts=" + ts + " now=" + now);
+                                return;
+                            }
+                            if (ts <= exitIpHandledTs) {
+                                mlog("MuseMask exitCheck reject stale-ts"
+                                        + " ts=" + ts + " handled="
+                                        + exitIpHandledTs);
+                                return;
+                            }
+                            mlog("MuseMask exitCheck accepted ts=" + ts
+                                    + " now=" + now);
                             exitIpHandledTs = Math.min(ts, now);
                             try {
                                 SharedPreferences p =
