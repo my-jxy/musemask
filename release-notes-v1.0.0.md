@@ -14,7 +14,7 @@
 
 本版起改用正式签名，与此前 debug 签名不同。从 debug 版升级需要先卸载旧版再安装，框架里的作用域需要重新勾选（包括 musemask 自身，自检现读需要）。卸载会清掉已保存的画像配置，装好后重新选一次预设即可。
 
-- APK SHA-256：`b32fcdfc610df949ecbc254fd93421d5b4f7f9dc65ad10e3417c5117dfaeeab5`
+- APK SHA-256：`f38356bc3ca8af4498db8313d376ffafef09680ecb58337c6909f609be23aa87`
 - 签名证书 SHA-256：`36724bee2bd354a0b0f4d1aa504a6018f502fe07ab5f1da0de65e6f5dc500644`
 
 ## 验证
