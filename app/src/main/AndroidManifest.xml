@@ -30,6 +30,8 @@
 
     <application
         android:label="Muse 伪装"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:theme="@android:style/Theme.Material.NoActionBar"
         android:supportsRtl="true">
         <activity
@@ -48,6 +50,8 @@
             android:name=".LauncherAlias"
             android:targetActivity=".SettingsActivity"
             android:exported="true"
+            android:icon="@mipmap/ic_launcher"
+            android:roundIcon="@mipmap/ic_launcher_round"
             android:label="Muse 伪装">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
