@@ -61,12 +61,21 @@ final class SignalCollector {
 
     private SignalCollector() {}
 
+    /** Per-install probe property name, set by the module. */
+    private static volatile String probeKey = null;
+
+    static void setProbeKey(String key) {
+        if (key != null && !key.isEmpty()) probeKey = key;
+    }
+
     /** True when this process is covered by the musemask hooks. */
     static boolean isHooked() {
+        String key = probeKey;
+        if (key == null) return false;
         try {
             Class<?> sp = Class.forName("android.os.SystemProperties");
             Method m = sp.getMethod("get", String.class);
-            Object v = m.invoke(null, "musemask.probe");
+            Object v = m.invoke(null, key);
             return "1".equals(v);
         } catch (Throwable t) {
             return false;

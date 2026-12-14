@@ -261,9 +261,43 @@ class SettingsActivity : ComponentActivity() {
         }
     }
 
+    // Per-install channel secrets: the token authenticates the
+    // EXIT_CHECK nudge and EXIT_READING reports between the
+    // settings app and hooked processes; the probe key is the
+    // randomised self-check marker name. Generated once, stored
+    // in remote prefs (module side) and mirrored into local
+    // prefs for ExitReadingReceiver.
+    private fun ensureChannelSecrets(): String {
+        val p = prefs ?: return ""
+        var token = p.getString(KEY_CHANNEL_TOKEN, "") ?: ""
+        val editor = p.edit()
+        var dirty = false
+        if (token.isEmpty()) {
+            token = randomHex(16)
+            editor.putString(KEY_CHANNEL_TOKEN, token)
+            dirty = true
+        }
+        if ((p.getString(KEY_PROBE_KEY, "") ?: "").isEmpty()) {
+            editor.putString(KEY_PROBE_KEY, "musemask.probe." + randomHex(4))
+            dirty = true
+        }
+        if (dirty) editor.apply()
+        getSharedPreferences(ExitReadingReceiver.CHANNEL_PREFS, MODE_PRIVATE)
+            .edit().putString(ExitReadingReceiver.KEY_CHANNEL_TOKEN, token)
+            .apply()
+        return token
+    }
+
+    private fun randomHex(bytes: Int): String {
+        val buf = ByteArray(bytes)
+        java.security.SecureRandom().nextBytes(buf)
+        return buf.joinToString("") { "%02x".format(it) }
+    }
+
     private fun handleServiceBind(s: XposedService) {
         service = s
         prefs = s.getRemotePreferences(PREFS)
+        ensureChannelSecrets()
         frameworkOk = true
         frameworkNameShort = s.frameworkName
         frameworkApi = s.apiVersion
@@ -607,21 +641,24 @@ class SettingsActivity : ComponentActivity() {
         val ts = System.currentTimeMillis()
         val echo = echoText.trim()
         val geo = geoText.trim()
+        val token = ensureChannelSecrets()
         prefsRef.edit()
             .putString(KEY_IP_ECHO_URL, echo)
             .putString(KEY_IP_GEO_URL, geo)
             .putLong(KEY_IP_REQUEST_TS, ts)
             .apply()
         // Long-lived target processes may hold a stale prefs
-        // snapshot; also nudge each scoped app directly.
+        // snapshot; also nudge each scoped app directly. The
+        // nudge carries only the timestamp and the channel
+        // token; endpoint URLs are read from remote prefs by
+        // the receiving process, never from broadcast extras.
         try {
             readScope()?.forEach { pkg ->
                 if (pkg == packageName) return@forEach
                 val i = Intent("com.an.musemask.EXIT_CHECK")
                 i.setPackage(pkg)
                 i.putExtra("ts", ts)
-                i.putExtra("echo", echo)
-                i.putExtra("geo", geo)
+                i.putExtra("token", token)
                 sendBroadcast(i)
             }
         } catch (t: Throwable) {
@@ -2138,6 +2175,13 @@ class SettingsActivity : ComponentActivity() {
                                     "不做后台周期查询；查不到显示「未检测」，不会假装通过。",
                             fontSize = 13.sp,
                         )
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            text = "接口保持默认时，主接口查不到会自动再问两个备用服务：" +
+                                    "ipinfo.io 和 checkip.amazonaws.com。只要你改了回显或归属接口，" +
+                                    "就只用你填的，不再问备用服务。",
+                            fontSize = 13.sp,
+                        )
                         Spacer(Modifier.height(12.dp))
                         TextField(
                             value = echoText,
@@ -2370,6 +2414,8 @@ class SettingsActivity : ComponentActivity() {
         private const val KEY_IP_GEO_URL = "ip_geo_url"
         private const val KEY_IP_REQUEST_TS = "ip_check_request_ts"
         private const val KEY_IP_CHECK_ENABLED = "ip_check_enabled"
+        private const val KEY_CHANNEL_TOKEN = "channel_token"
+        private const val KEY_PROBE_KEY = "probe_key"
         private const val DEFAULT_IP_ECHO_URL = "https://api.ipify.org?format=json"
         private const val DEFAULT_IP_GEO_URL = "https://ipapi.co/{ip}/json/"
         private const val EXIT_READING_MAX_AGE_MS = 60L * 60 * 1000

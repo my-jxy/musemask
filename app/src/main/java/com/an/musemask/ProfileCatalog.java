@@ -133,34 +133,42 @@ public final class ProfileCatalog {
             1793836800000L, // 2026-11-05T00:00:00Z
             "Google", "356938035643809");
 
-    // Pixel 8 (shiba), Android 16 BP2A.250805.005: build, bootloader
-    // (ripcurrent-16.3-13642541) and radio (g5300i-250605-250630)
-    // from public Pixel 8 firmware records.
+    // Pixel 8 (shiba), Android 17 CP4A.261105.040.A1 (incremental
+    // 16581829, patch 2026-11-05): fingerprint and build from
+    // Google OTA metadata records; bootloader follows the
+    // ripcurrent-17.0-<incremental> pattern; radio
+    // g5300i-260317-260505-B-15346003 verified on the Aug/Sep
+    // 2026 builds. TAC 35612569 from the public TAC database.
+    // Release 17 keeps RELEASE aligned with SDK_INT 37.
     public static final DevicePreset PIXEL_8 = new DevicePreset(
             "pixel8", "Pixel 8",
             "Pixel 8", "google", "Google", "shiba", "shiba", "shiba", "shiba",
-            "google/shiba/shiba:16/BP2A.250805.005/13642541:user/release-keys",
-            "BP2A.250805.005", "BP2A.250805.005",
-            "ripcurrent-16.3-13642541", "abfarm-release-rbe-64-0001", "android-build",
-            "g5300i-250605-250630-b-13713258",
-            "2025-08-05", "16", "13642541",
-            1754352000000L, // 2025-08-05T00:00:00Z
-            "Google", imeiWithLuhn("35300000000001"));
+            "google/shiba/shiba:17/CP4A.261105.040.A1/16581829:user/release-keys",
+            "CP4A.261105.040.A1", "CP4A.261105.040.A1",
+            "ripcurrent-17.0-16581829", "abfarm-release-rbe-64-0001", "android-build",
+            "g5300i-260317-260505-B-15346003",
+            "2026-11-05", "17", "16581829",
+            1791850580000L, // OTA timestamp 1791850580
+            "Google", imeiWithLuhn("35612569000001"));
 
-    // Galaxy S24 SM-S921B (e1s, Exynos 2400), firmware
-    // S921BXXS5AYB7: build UP1A.231005.007.S921BXXS5AYB7,
-    // security patch 2025-03-01, modem = PDA version. HOST/USER
+    // Galaxy S24 SM-S921B (e1s, Exynos 2400), Android 17
+    // firmware S921BXXSIEZJ1 (One UI 9.0, patch 2026-10-05):
+    // build number CP2A.260605.016.S921BXXSIEZJ1 and modem from
+    // public firmware records; fingerprint assembled in
+    // Samsung's standard brand/product/device:release/id/
+    // incremental form from those verified parts. HOST/USER
     // build fields are not public knowledge and are skipped.
+    // TAC 35145542 (SM-S921B/DS) from the public TAC database.
     public static final DevicePreset GALAXY_S24 = new DevicePreset(
             "galaxys24", "Galaxy S24 (SM-S921B)",
             "SM-S921B", "samsung", "samsung", "e1s", "e1sxeea", "e1s", "exynos2400",
-            "samsung/e1sxeea/e1s:14/UP1A.231005.007/S921BXXS5AYB7:user/release-keys",
-            "UP1A.231005.007.S921BXXS5AYB7", "UP1A.231005.007",
-            "S921BXXS5AYB7", null, null,
-            "S921BXXS5AYB7",
-            "2025-03-01", "14", "S921BXXS5AYB7",
-            1740009600000L, // 2025-02-20T00:00:00Z (firmware build date)
-            "Samsung", imeiWithLuhn("35300000000002"));
+            "samsung/e1sxeea/e1s:17/CP2A.260605.016.S921BXXSIEZJ1/S921BXXSIEZJ1:user/release-keys",
+            "CP2A.260605.016.S921BXXSIEZJ1", "CP2A.260605.016",
+            "S921BXXSIEZJ1", null, null,
+            "S921BXXSIEZJ1",
+            "2026-10-05", "17", "S921BXXSIEZJ1",
+            1791849600000L, // 2026-10-13T00:00:00Z (firmware build date)
+            "Samsung", imeiWithLuhn("35145542000001"));
 
     public static final List<DevicePreset> DEVICES =
             Arrays.asList(PIXEL_9_PRO, PIXEL_8, GALAXY_S24);
@@ -243,7 +251,7 @@ public final class ProfileCatalog {
 
     public static final Carrier ROGERS_CA = new Carrier(
             "Rogers", "302", "720", "ca",
-            "89302720123456789012", "302720123456789", 23456,
+            "89302720123456789018", "302720123456789", 23456,
             new int[]{7654321, 7654322, 7654330},
             new int[]{180, 181, 77},
             new int[]{2050, 3100, 600},
@@ -252,7 +260,7 @@ public final class ProfileCatalog {
 
     public static final Carrier EE_GB = new Carrier(
             "EE", "234", "30", "gb",
-            "89443012345678901234", "234301234567890", 34567,
+            "89443012345678901233", "234301234567890", 34567,
             new int[]{6543210, 6543211, 6543220},
             new int[]{150, 151, 66},
             new int[]{1650, 1650, 6300},
@@ -261,7 +269,7 @@ public final class ProfileCatalog {
 
     public static final Carrier VODAFONE_DE = new Carrier(
             "Vodafone", "262", "02", "de",
-            "89490212345678901234", "262021234567890", 45678,
+            "89490212345678901232", "262021234567890", 45678,
             new int[]{5432109, 5432110, 5432120},
             new int[]{140, 141, 55},
             new int[]{1650, 1650, 6300},
@@ -270,7 +278,7 @@ public final class ProfileCatalog {
 
     public static final Carrier DOCOMO_JP = new Carrier(
             "NTT docomo", "440", "10", "jp",
-            "89811012345678901234", "440101234567890", 56789,
+            "89811012345678901231", "440101234567890", 56789,
             new int[]{4321098, 4321099, 4321110},
             new int[]{130, 131, 44},
             new int[]{300, 1650, 300},
@@ -279,7 +287,7 @@ public final class ProfileCatalog {
 
     public static final Carrier SINGTEL_SG = new Carrier(
             "Singtel", "525", "01", "sg",
-            "89650112345678901234", "525011234567890", 67890,
+            "89650112345678901232", "525011234567890", 67890,
             new int[]{3210987, 3210988, 3210999},
             new int[]{120, 121, 33},
             new int[]{1650, 3100, 1650},
@@ -288,7 +296,7 @@ public final class ProfileCatalog {
 
     public static final Carrier TELSTRA_AU = new Carrier(
             "Telstra", "505", "01", "au",
-            "89610112345678901234", "505011234567890", 78901,
+            "89610112345678901236", "505011234567890", 78901,
             new int[]{2109876, 2109877, 2109888},
             new int[]{110, 111, 22},
             new int[]{1650, 9435, 1650},
