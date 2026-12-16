@@ -1,0 +1,4 @@
+12-14 18:17:22.254 25444 25444 I MuseMask: com.an.musemask: MuseMask hook ok: exitIpWatcher
+12-14 18:17:22.254 25444 25444 I MuseMask: com.an.musemask: MuseMask hook ok: signalReport
+12-14 18:17:25.711 25444 25897 I MuseMask: exitIp http failed url=https://api.ipify.org?format=json err=javax.net.ssl.SSLHandshakeException: connection closed
+12-14 18:17:26.930 25444 25897 I MuseMask: exitIp http failed url=https://ipinfo.io/json err=java.io.FileNotFoundException: https://ipinfo.io/json

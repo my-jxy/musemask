@@ -1,0 +1,1 @@
+小柠檬 2026-12-14 15:03 CST 本人截图：Muse 设置页额度卡英文（Free plan / 100% used / Weekly limit resets on Dec 16 / Additional tokens / 1% used (30B tokens left) / Upgrade），其余界面中文。此为额度卡诊断的正确目标（com.facebook.aura），Claude 三张图作废。

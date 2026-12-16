@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.calculateEndPadding
 import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
@@ -157,6 +158,10 @@ class SettingsActivity : ComponentActivity() {
     private var exitSummary by mutableStateOf("未检测")
     private var exitReadings by mutableStateOf<List<ExitReading>>(emptyList())
     private var signalReports by mutableStateOf<List<JSONObject>>(emptyList())
+
+    // Per-app detail page currently open ("<userId>:<pkg>"), or
+    // null for the app list.
+    private var detailAppKey by mutableStateOf<String?>(null)
 
     private var presetIndex by mutableStateOf(0)
     private var customSelected by mutableStateOf(false)
@@ -329,6 +334,10 @@ class SettingsActivity : ComponentActivity() {
             pendingSelfCheck = false
             runSelfCheck()
         } else if (page == 0) {
+            // Opening the self-check page: nudge scoped apps to
+            // re-measure their exit IP now, while this process
+            // is alive to receive the broadcasts.
+            requestExitCheck()
             runSelfCheck()
         }
     }
@@ -525,6 +534,235 @@ class SettingsActivity : ComponentActivity() {
         )
     }
 
+    /** One check row on an app's detail page. */
+    private class AppCheck(
+        val title: String,
+        val ok: Boolean,
+        val detail: String,
+    )
+
+    /**
+     * Per-app checks: the app's latest signal report and exit
+     * reading against its effective profile. Empty when the
+     * app has not reported anything yet.
+     */
+    private fun appChecks(userId: Int, pkg: String): List<AppCheck> {
+        val rep = signalReports.firstOrNull {
+            it.optString("pkg", "") == pkg &&
+                    it.optInt("userId", 0) == userId
+        }
+        val exit = exitReadings.firstOrNull {
+            it.pkg == pkg && it.userId == userId
+        }
+        if (rep == null && exit == null) return emptyList()
+        val eff = effectiveProfile(userId, pkg)
+        val out = ArrayList<AppCheck>()
+        fun fmt(v: Double) = String.format(Locale.US, "%.5f", v)
+
+        // 注入状态
+        if (rep == null) {
+            out.add(AppCheck("注入状态", false,
+                "暂无信号上报，打开该应用后自动上报"))
+        } else {
+            val hooked = rep.optBoolean("hooked")
+            out.add(AppCheck("注入状态", hooked,
+                if (hooked) "模块已注入该应用进程"
+                else "模块未注入，读到的是真实信号"))
+        }
+
+        // 定位
+        if (rep != null) {
+            if (!rep.optBoolean("hasLoc")) {
+                out.add(AppCheck("定位", false,
+                    "无定位读数（该应用可能未获定位权限）"))
+            } else {
+                val lat = rep.optDouble("lat")
+                val lng = rep.optDouble("lng")
+                val dLat = Math.abs(lat - eff.lat)
+                val dLng = Math.abs(lng - eff.lng)
+                // Drift radius is ~12 m; 0.005 deg (~500 m)
+                // leaves generous room while still catching a
+                // wrong-city reading.
+                val ok = dLat < 0.005 && dLng < 0.005
+                out.add(AppCheck("定位", ok,
+                    "读数 " + fmt(lat) + ", " + fmt(lng) +
+                            if (ok) "，与画像一致"
+                            else "，期望 " + fmt(eff.lat) + ", " +
+                                    fmt(eff.lng) + "（" + eff.label + "）"))
+            }
+
+            // 时区
+            val tz = rep.optString("tzId", "")
+            out.add(AppCheck("时区", tz == eff.tzId,
+                "读数 " + tz.ifEmpty { "（空）" } +
+                        if (tz == eff.tzId) "，与画像一致"
+                        else "，期望 " + eff.tzId))
+
+            // 语言
+            val loc = rep.optString("localeTag", "")
+            out.add(AppCheck("语言", loc == eff.languageTag,
+                "读数 " + loc.ifEmpty { "（空）" } +
+                        if (loc == eff.languageTag) "，与画像一致"
+                        else "，期望 " + eff.languageTag))
+
+            // 运营商
+            val op = rep.optString("simOperator", "")
+            val opName = rep.optString("simOperatorName", "")
+            val wantOp = eff.carrier.mccMnc()
+            out.add(AppCheck("运营商", op == wantOp,
+                "读数 " + opName + " " + op +
+                        if (op == wantOp) "，与画像一致"
+                        else "，期望 " + eff.carrier.name + " " + wantOp))
+
+            // 机型指纹
+            val model = rep.optString("model", "")
+            val dev = eff.device()
+            val modelOk = model == dev.model &&
+                    rep.optString("fingerprint", "") == dev.fingerprint
+            out.add(AppCheck("机型指纹", modelOk,
+                "读数 " + model.ifEmpty { "（空）" } +
+                        if (modelOk) "，与画像机型一致"
+                        else "，期望 " + dev.model))
+        }
+
+        // 出口 IP（该应用进程内实测）
+        val wantCountry = eff.country.uppercase(Locale.US)
+        when {
+            exit == null -> out.add(AppCheck("出口 IP", false,
+                "未检测，打开该应用后自动检测"))
+            exit.ip.isEmpty() -> out.add(AppCheck("出口 IP", false,
+                "检测失败 · " + relTime(exit.ts) +
+                        "检测，点「请求刷新出口」重试"))
+            else -> {
+                val countryOk = exit.country == wantCountry
+                out.add(AppCheck("出口 IP", countryOk,
+                    exit.ip + " · " + exit.country + " · " +
+                            relTime(exit.ts) + "检测" +
+                            if (countryOk) "，与画像国家一致"
+                            else "，画像国家为 " + wantCountry +
+                                    "，出口与画像不一致"))
+            }
+        }
+
+        // 信号新鲜度
+        if (rep != null) {
+            val ts = rep.optLong("ts", 0)
+            val fresh = System.currentTimeMillis() - ts <
+                    EXIT_READING_MAX_AGE_MS
+            out.add(AppCheck("信号新鲜度", fresh,
+                relTime(ts) + "上报" +
+                        if (fresh) "" else "，读数已过期，打开该应用刷新"))
+        }
+        return out
+    }
+
+    @Composable
+    private fun StatusDot(color: Color) {
+        Box(
+            modifier = Modifier
+                .size(10.dp)
+                .background(color, CircleShape)
+        )
+    }
+
+    @Composable
+    private fun AppDetailPage(
+        key: String, modifier: Modifier, padding: PaddingValues
+    ) {
+        val sep = key.indexOf(':')
+        val userId = key.substring(0, sep).toIntOrNull() ?: 0
+        val pkg = key.substring(sep + 1)
+        val eff = effectiveProfile(userId, pkg)
+        val checks = appChecks(userId, pkg)
+        val bad = checks.count { !it.ok }
+        LazyColumn(
+            modifier = modifier.padding(horizontal = 12.dp),
+            contentPadding = padding,
+        ) {
+            item {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(
+                        start = 4.dp, top = 8.dp, bottom = 4.dp
+                    ),
+                ) {
+                    AppIcon(pkg)
+                    Spacer(Modifier.width(10.dp))
+                    Column {
+                        Text(
+                            text = appLabel(pkg) +
+                                    if (userId == 999) " · 双开" else "",
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = "画像：" + eff.label + " · " +
+                                    when {
+                                        checks.isEmpty() -> "暂无读数"
+                                        bad == 0 -> "全部正常"
+                                        else -> bad.toString() + " 项异常"
+                                    },
+                            fontSize = 13.sp,
+                        )
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Button(
+                    onClick = { detailAppKey = null },
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text(text = "返回应用列表") }
+                Spacer(Modifier.height(12.dp))
+            }
+            item {
+                SectionTitle(text = "检查项")
+                Card {
+                    if (checks.isEmpty()) {
+                        BasicComponent(
+                            title = "暂无读数",
+                            summary = "打开该应用几秒钟后回来点「刷新读数」",
+                        )
+                    }
+                    checks.forEachIndexed { index, check ->
+                        if (index > 0) RowDivider()
+                        BasicComponent(
+                            title = check.title,
+                            summary = check.detail,
+                            startAction = {
+                                Box(
+                                    modifier = Modifier.padding(end = 12.dp)
+                                ) {
+                                    StatusDot(
+                                        if (check.ok) GREEN else RED
+                                    )
+                                }
+                            },
+                        )
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Button(
+                        onClick = { requestExitCheck() },
+                        modifier = Modifier.weight(1f),
+                    ) { Text(text = "请求刷新出口") }
+                    Button(
+                        onClick = { runSelfCheck() },
+                        colors = ButtonDefaults.buttonColorsPrimary(),
+                        modifier = Modifier.weight(1f),
+                    ) { Text(text = if (checking) "读取中…" else "刷新读数") }
+                }
+                if (exitHint.isNotEmpty()) {
+                    Text(
+                        text = exitHint, fontSize = 13.sp,
+                        modifier = Modifier.padding(
+                            start = 16.dp, top = 10.dp, end = 8.dp
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
     private fun setAppProfile(userId: Int, pkg: String, presetId: String?) {
         val key = ProfileCatalog.appProfileKey(userId, pkg)
         if (presetId == null) appProfiles.remove(key)
@@ -711,6 +949,7 @@ class SettingsActivity : ComponentActivity() {
 
     private class ExitReading {
         var pkg: String = ""
+        var userId: Int = 0
         var ip: String = ""
         var country: String = ""
         var ts: Long = 0
@@ -771,6 +1010,7 @@ class SettingsActivity : ComponentActivity() {
                 r.ip = o.optString("ip", "")
                 r.country = o.optString("country", "").uppercase(Locale.US)
                 r.ts = o.optLong("ts", 0)
+                r.userId = o.optInt("userId", 0)
             } catch (e: Exception) {
                 r.note = "未检测（读数损坏）"
                 out.add(r)
@@ -1646,6 +1886,11 @@ class SettingsActivity : ComponentActivity() {
 
     @Composable
     private fun HomePage(modifier: Modifier, padding: PaddingValues) {
+        val detailKey = detailAppKey
+        if (detailKey != null) {
+            AppDetailPage(detailKey, modifier, padding)
+            return
+        }
         LazyColumn(
             modifier = modifier.padding(horizontal = 12.dp),
             contentPadding = padding,
@@ -1712,28 +1957,47 @@ class SettingsActivity : ComponentActivity() {
                     }
                     entries.forEach { (userId, pkg) ->
                         val eff = effectiveProfile(userId, pkg)
-                        val rep = signalReports.firstOrNull {
-                            it.optString("pkg", "") == pkg &&
-                                    it.optInt("userId", 0) == userId
+                        val checks = appChecks(userId, pkg)
+                        val bad = checks.count { !it.ok }
+                        val exit = exitReadings.firstOrNull {
+                            it.pkg == pkg && it.userId == userId
                         }
-                        val readLine = if (rep != null &&
-                            rep.optBoolean("hasLoc")
-                        ) {
-                            "读数 " + String.format(
-                                Locale.US, "%.5f", rep.optDouble("lat")
-                            ) + ", " + String.format(
-                                Locale.US, "%.5f", rep.optDouble("lng")
-                            ) + " · " + rep.optString("tzId", "") +
-                                    " · " + relTime(rep.optLong("ts", 0)) + "上报"
-                        } else "暂无读数，打开该应用后上报"
-                        BasicComponent(
+                        val exitLine = when {
+                            exit == null -> "出口未检测"
+                            exit.ip.isEmpty() -> "出口检测失败"
+                            else -> "出口 " + exit.ip +
+                                    (if (exit.country.isNotEmpty())
+                                        " · " + exit.country else "")
+                        }
+                        val stateText = when {
+                            checks.isEmpty() -> "暂无读数"
+                            bad == 0 -> "全部正常"
+                            else -> bad.toString() + " 项异常"
+                        }
+                        ArrowPreference(
                             title = appLabel(pkg) +
                                     if (userId == 999) " · 双开" else "",
-                            summary = "画像：" + eff.label + "\n" + readLine,
+                            summary = "画像：" + eff.label + " · " +
+                                    exitLine + " · " + stateText,
                             startAction = {
-                                Box(modifier = Modifier.padding(end = 12.dp)) {
+                                Row(
+                                    verticalAlignment =
+                                        Alignment.CenterVertically,
+                                    modifier = Modifier.padding(end = 12.dp),
+                                ) {
                                     AppIcon(pkg)
+                                    Spacer(Modifier.width(8.dp))
+                                    StatusDot(
+                                        when {
+                                            checks.isEmpty() -> DOT_GRAY
+                                            bad == 0 -> GREEN
+                                            else -> RED
+                                        }
+                                    )
                                 }
+                            },
+                            onClick = {
+                                detailAppKey = "$userId:$pkg"
                             },
                         )
                     }
@@ -2613,6 +2877,7 @@ class SettingsActivity : ComponentActivity() {
 
         private val GREEN = Color(0xFF30D158)
         private val RED = Color(0xFFFF453A)
+        private val DOT_GRAY = Color(0xFF8E8E93)
         private val GREY = Color(0xFF8E8E93)
 
         private var boundService: XposedService? = null

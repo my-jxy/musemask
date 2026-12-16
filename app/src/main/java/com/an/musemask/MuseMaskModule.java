@@ -258,6 +258,24 @@ public class MuseMaskModule extends XposedModule {
             handler.postDelayed(loop[0], delayMs[0]);
         };
         handler.postDelayed(loop[0], 3000);
+        // One automatic reading per process start, so every
+        // hooked app reports its own exit IP without waiting
+        // for a manual refresh request. Per-app proxy routing
+        // means the reading is only meaningful from inside
+        // this process. Delayed so the app's network stack
+        // (VPN/proxy) is up; respects the master switch.
+        handler.postDelayed(() -> {
+            try {
+                SharedPreferences p = getRemotePreferences("musemask");
+                if (!p.getBoolean(KEY_IP_CHECK_ENABLED, true)) return;
+                String echoUrl = p.getString(KEY_IP_ECHO_URL,
+                        DEFAULT_IP_ECHO_URL);
+                String geoUrl = p.getString(KEY_IP_GEO_URL,
+                        DEFAULT_IP_GEO_URL);
+                new Thread(() -> queryExitIp(pkg, echoUrl, geoUrl))
+                        .start();
+            } catch (Throwable ignored) {}
+        }, 8000);
     }
 
     private String channelToken() {
@@ -427,6 +445,8 @@ public class MuseMaskModule extends XposedModule {
                     i.setComponent(new android.content.ComponentName(
                             "com.an.musemask",
                             "com.an.musemask.ExitReadingReceiver"));
+                    i.addFlags(android.content.Intent
+                            .FLAG_INCLUDE_STOPPED_PACKAGES);
                     i.putExtra("signal_report", report.toString());
                     i.putExtra(EXTRA_TOKEN, channelToken());
                     ctx.sendBroadcast(i);
@@ -509,24 +529,57 @@ public class MuseMaskModule extends XposedModule {
             o.put("country", country.toUpperCase(java.util.Locale.US));
             o.put("ts", System.currentTimeMillis());
             o.put("pkg", pkg);
-            // Remote prefs are read-only in hooked processes; report
-            // through the module app's provider instead.
-            android.content.Context ctx = currentAppContext();
-            if (ctx != null) {
-                android.content.Intent i = new android.content.Intent(
-                        "com.an.musemask.EXIT_READING");
-                i.setComponent(new android.content.ComponentName(
-                        "com.an.musemask",
-                        "com.an.musemask.ExitReadingReceiver"));
-                i.putExtra("reading", o.toString());
-                i.putExtra(EXTRA_TOKEN, channelToken());
-                ctx.sendBroadcast(i);
-            }
+            o.put("userId", android.os.Process.myUid() / 100000);
+            // Cache for re-delivery: HyperOS WakePath rejects
+            // broadcasts to the module app while its process is
+            // not running, so a process-start reading would be
+            // lost. Re-broadcast the cached reading on a slow
+            // cadence until it has had ample chance to land
+            // (the receiver overwrites by package, same ts).
+            lastExitReadingJson = o.toString();
+            exitResendCount = 0;
+            sendExitReadingBroadcast();
+            scheduleExitResend(pkg);
             mlog("MuseMask exitIp pkg=" + pkg + " ip=" + ip
                     + " country=" + country);
         } catch (Throwable t) {
             mlog("MuseMask exitIp write failed: " + t);
         }
+    }
+
+    private static volatile String lastExitReadingJson = null;
+    private static volatile int exitResendCount = 0;
+    private static final int EXIT_RESEND_MAX = 10;
+
+    private void sendExitReadingBroadcast() {
+        String json = lastExitReadingJson;
+        if (json == null) return;
+        android.content.Context ctx = currentAppContext();
+        if (ctx == null) return;
+        android.content.Intent i = new android.content.Intent(
+                "com.an.musemask.EXIT_READING");
+        i.setComponent(new android.content.ComponentName(
+                "com.an.musemask",
+                "com.an.musemask.ExitReadingReceiver"));
+        i.addFlags(android.content.Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
+        i.putExtra("reading", json);
+        i.putExtra(EXTRA_TOKEN, channelToken());
+        ctx.sendBroadcast(i);
+    }
+
+    private void scheduleExitResend(String pkg) {
+        android.os.Handler handler = new android.os.Handler(
+                android.os.Looper.getMainLooper());
+        handler.postDelayed(() -> {
+            if (exitResendCount >= EXIT_RESEND_MAX) return;
+            exitResendCount++;
+            sendExitReadingBroadcast();
+            // Piggyback a fresh signal snapshot so the whole
+            // per-app row lands together once the module
+            // process is reachable.
+            sendSignalReport(pkg, true);
+            scheduleExitResend(pkg);
+        }, 60000);
     }
 
     private static String httpGet(String url) {

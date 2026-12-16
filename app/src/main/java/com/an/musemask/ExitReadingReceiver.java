@@ -153,6 +153,7 @@ public class ExitReadingReceiver extends BroadcastReceiver {
             out.put("country", in.optString("country", ""));
             out.put("ts", in.optLong("ts", System.currentTimeMillis()));
             out.put("pkg", pkg);
+            out.put("userId", in.optInt("userId", 0));
             android.util.Log.i("MuseMask",
                     "exitReading store reading pkg=" + pkg
                             + " sender=" + sender);
