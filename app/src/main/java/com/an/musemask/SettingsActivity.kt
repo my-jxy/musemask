@@ -843,16 +843,16 @@ class SettingsActivity : ComponentActivity() {
     private fun refreshSelfStatus() {
         when {
             selfHooked() -> {
-                selfText = "已注入自身进程，主页现读即目标应用会读到的伪装值"
+                selfText = "已注入自身进程，本机现读即目标应用会读到的伪装值"
                 selfOk = true
             }
             selfScoped -> {
-                selfText = "已勾选自身作用域，重启本应用后主页现读生效"
+                selfText = "已勾选自身作用域，重启本应用后本机现读生效"
                 selfOk = false
             }
             else -> {
                 selfText = "未注入自身进程：勾选 musemask 自身作用域后，" +
-                        "主页才能现读伪装值（不需要另装任何应用）"
+                        "「Muse 伪装（自身）」详情才能现读伪装值（不需要另装任何应用）"
                 selfOk = false
             }
         }
@@ -881,7 +881,7 @@ class SettingsActivity : ComponentActivity() {
                         approved: MutableList<String>
                     ) {
                         scopeHint = if (self) {
-                            "已勾选自身作用域，重启本应用后主页现读生效"
+                            "已勾选自身作用域，重启本应用后本机现读生效"
                         } else {
                             "已加入作用域，重启该应用后伪装生效"
                         }
@@ -908,7 +908,7 @@ class SettingsActivity : ComponentActivity() {
         val s = service ?: return
         try {
             s.removeScope(listOf(packageName))
-            scopeHint = "已取消自身作用域（重启本应用后主页走目标进程上报）"
+            scopeHint = "已取消自身作用域（重启本应用后自身详情走目标进程上报）"
             Log.i(TAG, "scope removed self")
             refreshScopeStatus()
         } catch (t: Throwable) {
@@ -1445,14 +1445,23 @@ class SettingsActivity : ComponentActivity() {
             } else {
                 // The dev probe package's own exit route is a test
                 // artifact, so real targets win when one has a
-                // fresh reading.
+                // fresh reading. The primary reading must come
+                // from an app whose effective profile is this
+                // profile's country: judging Claude's US exit
+                // against the HK default would be a false
+                // contradiction.
                 val primary = exits.filter {
-                    it.pkg != packageName && it.pkg != PROBE_PKG
+                    it.pkg != packageName && it.pkg != PROBE_PKG &&
+                            effectiveProfile(it.userId, it.pkg).country
+                                .uppercase(Locale.US) == profileCountry
                 }.firstOrNull { it.state == 0 }
-                    ?: exits.firstOrNull { it.state == 0 }
+                    ?: exits.firstOrNull {
+                        it.state == 0 && effectiveProfile(it.userId, it.pkg)
+                            .country.uppercase(Locale.US) == profileCountry
+                    }
                 if (primary == null) {
                     summary = if (exits.isEmpty()) "未检测（目标应用尚未完成出口检测）"
-                    else exits[0].note + "（" + appLabel(exits[0].pkg) + "）"
+                    else "暂无与画像同国的应用出口读数"
                     state = 2
                 } else {
                     val match = primary.country == profileCountry
@@ -1484,13 +1493,22 @@ class SettingsActivity : ComponentActivity() {
                     )
                 }
                 for (r in exits) {
+                    // Each app's exit is judged against its own
+                    // effective profile, not the default.
+                    val ownCountry = effectiveProfile(r.userId, r.pkg)
+                        .country.uppercase(Locale.US)
                     details.add(
                         DetailRow(
                             appLabel(r.pkg),
                             if (r.state == 0) countryZh(r.country) + " · " + r.ip +
-                                    " · " + relTime(r.ts) + "上报"
+                                    " · " + relTime(r.ts) + "上报" +
+                                    if (r.country == ownCountry) "，与该应用画像一致"
+                                    else "，该应用画像国家为" +
+                                            countryZh(ownCountry)
                             else r.note,
-                            r.state
+                            if (r.state == 0) {
+                                if (r.country == ownCountry) 0 else 1
+                            } else r.state
                         )
                     )
                 }
@@ -1513,13 +1531,13 @@ class SettingsActivity : ComponentActivity() {
         }
         summaryText = when (sourceKind) {
             SRC_SELF -> if (fails == 0) "一致性检查：未发现矛盾项"
-            else "一致性检查：" + fails + " 项不一致，请看红点行"
+            else "一致性检查：" + fails + " 项不一致，请看「Muse 伪装（自身）」详情"
             SRC_FALLBACK -> if (fails == 0) {
                 "一致性检查（目标进程上报）：未发现矛盾项"
             } else {
-                "一致性检查（目标进程上报）：" + fails + " 项不一致，请看红点行"
+                "一致性检查（目标进程上报）：" + fails + " 项不一致，请看「Muse 伪装（自身）」详情"
             }
-            else -> if (fails > 0) "一致性检查：" + fails + " 项不一致，请看红点行"
+            else -> if (fails > 0) "一致性检查：" + fails + " 项不一致，请看「Muse 伪装（自身）」详情"
             else "自检未注入，本地信号未检测（显示画像配置）"
         }
         val log = StringBuilder("selfcheck profile=" + p.id + "\n")
@@ -1888,7 +1906,11 @@ class SettingsActivity : ComponentActivity() {
     private fun HomePage(modifier: Modifier, padding: PaddingValues) {
         val detailKey = detailAppKey
         if (detailKey != null) {
-            AppDetailPage(detailKey, modifier, padding)
+            if (detailKey == SELF_DETAIL_KEY) {
+                SelfDetailPage(modifier, padding)
+            } else {
+                AppDetailPage(detailKey, modifier, padding)
+            }
             return
         }
         LazyColumn(
@@ -1910,21 +1932,6 @@ class SettingsActivity : ComponentActivity() {
                         start = 16.dp, top = 16.dp, end = 8.dp, bottom = 8.dp
                     ),
                 )
-                Card {
-                    Column {
-                        if (overview.isEmpty()) {
-                            BasicComponent(
-                                title = "尚无读数",
-                                summary = "点右上角刷新后现读一遍",
-                            )
-                        }
-                        overview.forEachIndexed { index, item ->
-                            if (index > 0) RowDivider()
-                            OverviewRow(item)
-                        }
-                    }
-                }
-                Spacer(Modifier.height(12.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     Button(
                         onClick = { requestExitCheck() },
@@ -1946,7 +1953,7 @@ class SettingsActivity : ComponentActivity() {
                 }
             }
             item {
-                SectionTitle(text = "各应用画像")
+                SectionTitle(text = "应用检查")
                 Card {
                     val entries = appProfileEntries()
                     if (entries.isEmpty()) {
@@ -2001,6 +2008,128 @@ class SettingsActivity : ComponentActivity() {
                             },
                         )
                     }
+                    // Self row: the live in-process readings live
+                    // behind this row's detail page, attributed
+                    // to musemask itself like every other app.
+                    val selfFails = overview.count { it.state == 1 }
+                    val selfStateText = when {
+                        checking -> "读取中…"
+                        overview.isEmpty() -> "尚无读数"
+                        selfFails > 0 -> selfFails.toString() + " 项不一致"
+                        !selfOk && selfScoped -> "待重启生效"
+                        !selfOk -> "自检未注入"
+                        else -> "全部正常"
+                    }
+                    ArrowPreference(
+                        title = "Muse 伪装（自身）",
+                        summary = "画像：" + profile.label + " · " +
+                                selfStateText,
+                        startAction = {
+                            Row(
+                                verticalAlignment =
+                                    Alignment.CenterVertically,
+                                modifier = Modifier.padding(end = 12.dp),
+                            ) {
+                                AppIcon(packageName)
+                                Spacer(Modifier.width(8.dp))
+                                StatusDot(
+                                    when {
+                                        overview.isEmpty() || checking ->
+                                            DOT_GRAY
+                                        selfFails > 0 || !selfOk -> RED
+                                        else -> GREEN
+                                    }
+                                )
+                            }
+                        },
+                        onClick = { detailAppKey = SELF_DETAIL_KEY },
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * Detail page for musemask itself: the ten live in-process
+     * readings (or the fallback snapshot when self-injection is
+     * off), each row labelled with its source, plus the
+     * self-scope request when injection is missing.
+     */
+    @Composable
+    private fun SelfDetailPage(modifier: Modifier, padding: PaddingValues) {
+        val fails = overview.count { it.state == 1 }
+        LazyColumn(
+            modifier = modifier.padding(horizontal = 12.dp),
+            contentPadding = padding,
+        ) {
+            item {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(
+                        start = 4.dp, top = 8.dp, bottom = 4.dp
+                    ),
+                ) {
+                    AppIcon(packageName)
+                    Spacer(Modifier.width(10.dp))
+                    Column {
+                        Text(
+                            text = "Muse 伪装（自身）",
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = "画像：" + profile.label + " · " +
+                                    when {
+                                        overview.isEmpty() -> "尚无读数"
+                                        fails == 0 -> "全部正常"
+                                        else -> fails.toString() + " 项不一致"
+                                    },
+                            fontSize = 13.sp,
+                        )
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Button(
+                    onClick = { detailAppKey = null },
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text(text = "返回应用列表") }
+                Spacer(Modifier.height(12.dp))
+            }
+            item {
+                SectionTitle(text = "检查项")
+                Card {
+                    Column {
+                        if (overview.isEmpty()) {
+                            BasicComponent(
+                                title = "尚无读数",
+                                summary = "点下方「刷新读数」现读一遍",
+                            )
+                        }
+                        overview.forEachIndexed { index, item ->
+                            if (index > 0) RowDivider()
+                            OverviewRow(item)
+                        }
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Button(
+                        onClick = { requestExitCheck() },
+                        modifier = Modifier.weight(1f),
+                    ) { Text(text = "请求刷新出口") }
+                    Button(
+                        onClick = { runSelfCheck() },
+                        colors = ButtonDefaults.buttonColorsPrimary(),
+                        modifier = Modifier.weight(1f),
+                    ) { Text(text = if (checking) "读取中…" else "刷新读数") }
+                }
+                if (exitHint.isNotEmpty()) {
+                    Text(
+                        text = exitHint, fontSize = 13.sp,
+                        modifier = Modifier.padding(
+                            start = 16.dp, top = 10.dp, end = 8.dp
+                        ),
+                    )
                 }
             }
             if (!selfOk) {
@@ -2338,8 +2467,8 @@ class SettingsActivity : ComponentActivity() {
                 }
                 Text(
                     text = "开关与画像修改后，重启目标应用生效。\n" +
-                            "主页在本应用进程现读伪装值（需在作用域页勾选 musemask 自身），" +
-                            "就是目标应用会读到的值；未勾选自身时主页显示目标应用上报的读数。",
+                            "「Muse 伪装（自身）」详情在本应用进程现读伪装值（需在作用域页勾选 musemask 自身），" +
+                            "就是目标应用会读到的值；未勾选自身时自身详情显示目标应用上报的读数。",
                     fontSize = 13.sp,
                     modifier = Modifier.padding(16.dp),
                 )
@@ -2447,7 +2576,7 @@ class SettingsActivity : ComponentActivity() {
                                 BasicComponent(
                                     title = "musemask（自身）",
                                     summary = "自检注入：" +
-                                            if (selfOk) "已注入，主页现读生效"
+                                            if (selfOk) "已注入，本机现读生效"
                                             else "待重启本应用后生效",
                                     startAction = {
                                         Box(modifier = Modifier.padding(end = 12.dp)) {
@@ -2612,13 +2741,13 @@ class SettingsActivity : ComponentActivity() {
                                 ?.putBoolean(KEY_IP_CHECK_ENABLED, enabled)?.apply()
                         },
                         title = "出口 IP 检测",
-                        summary = "关闭后目标应用不再查询出口，主页出口行显示已关闭",
+                        summary = "关闭后目标应用不再查询出口，应用详情的出口行显示已关闭",
                     )
                     Column(modifier = Modifier.padding(16.dp)) {
                         Text(
                             text = "出口在每个目标应用自己的进程内检测（按应用分流代理时才准，" +
-                                    "模块自己进程的出口不算数）。只在主页请求刷新后查询，" +
-                                    "不做后台周期查询；查不到显示「未检测」，不会假装通过。",
+                                    "模块自己进程的出口不算数）。应用启动后自动检测一次，" +
+                                    "也可点「请求刷新出口」更新；查不到显示「未检测」，不会假装通过。",
                             fontSize = 13.sp,
                         )
                         Spacer(Modifier.height(8.dp))
@@ -2754,10 +2883,10 @@ class SettingsActivity : ComponentActivity() {
                     )
                     BasicComponent(
                         title = "勾选 musemask 自身",
-                        summary = "主页在本应用进程现读伪装值，需要框架把钩子注入本应用：" +
+                        summary = "「Muse 伪装（自身）」详情在本应用进程现读伪装值，需要框架把钩子注入本应用：" +
                                 "在作用域页点「请求勾选自身作用域」，或在框架作用域里一并勾选" +
                                 " musemask 自身（不需要另装任何应用）。" +
-                                "未勾选时主页只显示目标应用上报的读数，并给出引导。",
+                                "未勾选时自身详情只显示目标应用上报的读数，并给出引导。",
                     )
                     if (!selfOk && !selfScoped) {
                         Column(
@@ -2783,7 +2912,7 @@ class SettingsActivity : ComponentActivity() {
                     BasicComponent(
                         title = "重启目标应用",
                         summary = "勾选或改画像后，强停并重开目标应用，伪装才会生效；" +
-                                "勾选自身后重启本应用，主页现读生效。",
+                                "勾选自身后重启本应用，本机现读生效。",
                     )
                 }
             }
@@ -2798,7 +2927,7 @@ class SettingsActivity : ComponentActivity() {
                     BasicComponent(
                         title = "画像与出口对齐",
                         summary = "画像国家应与目标应用的代理出口国家一致。" +
-                                "主页的出口 IP 行会直接指出不一致，并建议切换到对应预设。",
+                                "应用详情的出口 IP 行会直接指出不一致，并建议切换到对应预设。",
                     )
                 }
             }
@@ -2807,7 +2936,7 @@ class SettingsActivity : ComponentActivity() {
                 Card {
                     BasicComponent(
                         title = "本地信号现读",
-                        summary = "勾选自身作用域后，主页现读定位、时区、语言、运营商、" +
+                        summary = "勾选自身作用域后，「Muse 伪装（自身）」详情现读定位、时区、语言、运营商、" +
                                 "机型、Wi-Fi、基站、VPN 痕迹与 Widevine（就是目标应用会读到的值），" +
                                 "每行绿点一致、红点矛盾、灰点未检测，点行可展开明细。" +
                                 "未勾选自身时显示目标应用上报的最近读数。",
@@ -2852,6 +2981,7 @@ class SettingsActivity : ComponentActivity() {
 
     companion object {
         private const val TAG = "MUSKSELF"
+        private const val SELF_DETAIL_KEY = "self"
         private const val PREFS = "musemask"
         private const val UI_PREFS = "musemask_ui"
         private const val KEY_DARK_MODE = "dark_mode"
