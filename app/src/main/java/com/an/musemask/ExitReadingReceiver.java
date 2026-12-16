@@ -99,12 +99,19 @@ public class ExitReadingReceiver extends BroadcastReceiver {
                 String pkg = sender != null ? sender
                         : parsed.optString("pkg", "");
                 if (!pkg.isEmpty() && parsed.has("ts")) {
+                    // Key by user as well as package: the same
+                    // app in the main space and dual-open (999)
+                    // runs different per-app profiles, and their
+                    // snapshots must not overwrite each other.
+                    int userId = parsed.optInt("userId", 0);
                     android.util.Log.i("MuseMask",
-                            "exitReading store signal pkg=" + pkg);
+                            "exitReading store signal pkg=" + pkg
+                                    + " user=" + userId);
                     context.getSharedPreferences(LOCAL_PREFS,
                                     Context.MODE_PRIVATE)
                             .edit()
-                            .putString("signal_report_" + pkg, signal)
+                            .putString("signal_report_" + userId + ":"
+                                    + pkg, signal)
                             .apply();
                 }
             } catch (Exception ignored) {}

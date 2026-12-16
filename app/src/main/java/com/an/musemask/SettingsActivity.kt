@@ -169,6 +169,10 @@ class SettingsActivity : ComponentActivity() {
     private var saveText by mutableStateOf("")
     private val switchStates = mutableStateMapOf<String, Boolean>()
 
+    // Per-app profile assignments: "<userId>:<pkg>" -> preset id.
+    // Missing entry = follow the default profile.
+    private val appProfiles = mutableStateMapOf<String, String>()
+
     private var echoText by mutableStateOf(DEFAULT_IP_ECHO_URL)
     private var geoText by mutableStateOf(DEFAULT_IP_GEO_URL)
     private var exitHint by mutableStateOf("")
@@ -334,6 +338,23 @@ class SettingsActivity : ComponentActivity() {
     private fun loadFromPrefs() {
         val p = prefs ?: return
         profile = ProfileCatalog.fromJsonString(p.getString(KEY_PROFILE, null))
+        // Per-app assignments; first run after the upgrade
+        // migrates the seed map (Claude and dual-open Muse stay
+        // on the US profile) so the hook stops using its
+        // built-in pre-migration fallback.
+        val rawAppProfiles = p.getString(KEY_APP_PROFILES, null)
+        val parsed = ProfileCatalog.parseAppProfiles(rawAppProfiles)
+        appProfiles.clear()
+        if (parsed == null) {
+            val seed = ProfileCatalog.seedAppProfiles()
+            appProfiles.putAll(seed)
+            p.edit().putString(
+                KEY_APP_PROFILES, ProfileCatalog.appProfilesToJson(seed)
+            ).apply()
+            Log.i(TAG, "app profiles migrated seed=" + seed.size)
+        } else {
+            appProfiles.putAll(parsed)
+        }
         echoText = p.getString(KEY_IP_ECHO_URL, DEFAULT_IP_ECHO_URL)
             ?: DEFAULT_IP_ECHO_URL
         geoText = p.getString(KEY_IP_GEO_URL, DEFAULT_IP_GEO_URL)
@@ -460,6 +481,59 @@ class SettingsActivity : ComponentActivity() {
         fillProfileUi()
         updateWarnings()
         Log.i(TAG, "intent preset applied id=" + np.id)
+    }
+
+    // ---------------- per-app profiles ----------------
+
+    private fun effectiveProfile(
+        userId: Int, pkg: String
+    ): ProfileCatalog.Profile =
+        ProfileCatalog.resolveProfile(profile, appProfiles, userId, pkg)
+
+    /** (userId, pkg) rows shown in the per-app list. */
+    private fun appProfileEntries(): List<Pair<Int, String>> {
+        val out = LinkedHashSet<Pair<Int, String>>()
+        val scope = scopeList
+        if (scope != null) {
+            for (pkg in scope) {
+                if (pkg != packageName) out.add(0 to pkg)
+            }
+            // Dual-open Muse lives in user 999; the framework
+            // scope list only names packages, so surface the
+            // 999 row whenever Muse is scoped.
+            if (scope.contains("com.facebook.aura")) {
+                out.add(999 to "com.facebook.aura")
+            }
+        } else {
+            // No framework scope list: fall back to apps that
+            // have reported readings.
+            val reported = (exitReadings.map { it.pkg } +
+                    signalReports.map { it.optString("pkg", "") })
+                .filter { it.isNotEmpty() && it != packageName }
+                .distinct()
+            for (pkg in reported) out.add(0 to pkg)
+        }
+        for (key in appProfiles.keys) {
+            val sep = key.indexOf(':')
+            if (sep > 0) {
+                val uid = key.substring(0, sep).toIntOrNull()
+                if (uid != null) out.add(uid to key.substring(sep + 1))
+            }
+        }
+        return out.sortedWith(
+            compareBy({ appLabel(it.second) }, { it.first })
+        )
+    }
+
+    private fun setAppProfile(userId: Int, pkg: String, presetId: String?) {
+        val key = ProfileCatalog.appProfileKey(userId, pkg)
+        if (presetId == null) appProfiles.remove(key)
+        else appProfiles[key] = presetId
+        prefs?.edit()?.putString(
+            KEY_APP_PROFILES,
+            ProfileCatalog.appProfilesToJson(HashMap(appProfiles))
+        )?.apply()
+        Log.i(TAG, "app profile set key=" + key + " preset=" + presetId)
     }
 
     // ---------------- scope / self-injection status ----------------
@@ -799,7 +873,15 @@ class SettingsActivity : ComponentActivity() {
         sourceKind: Int,
         fallbackPkg: String?
     ) {
-        val p = profile
+        // Fallback snapshots come from a target process: judge
+        // them against that app's effective profile, not the
+        // default. Self readings always use the default.
+        val p = if (sourceKind == SRC_FALLBACK && report != null) {
+            effectiveProfile(
+                report.optInt("userId", 0),
+                report.optString("pkg", "")
+            )
+        } else profile
         val profileCountry = p.country.uppercase(Locale.US)
         val scopeNow = readScope()
         // Only scoped targets count: readings attributed to
@@ -1618,6 +1700,45 @@ class SettingsActivity : ComponentActivity() {
                     )
                 }
             }
+            item {
+                SectionTitle(text = "各应用画像")
+                Card {
+                    val entries = appProfileEntries()
+                    if (entries.isEmpty()) {
+                        BasicComponent(
+                            title = "暂无作用域应用",
+                            summary = "默认画像：" + profile.label,
+                        )
+                    }
+                    entries.forEach { (userId, pkg) ->
+                        val eff = effectiveProfile(userId, pkg)
+                        val rep = signalReports.firstOrNull {
+                            it.optString("pkg", "") == pkg &&
+                                    it.optInt("userId", 0) == userId
+                        }
+                        val readLine = if (rep != null &&
+                            rep.optBoolean("hasLoc")
+                        ) {
+                            "读数 " + String.format(
+                                Locale.US, "%.5f", rep.optDouble("lat")
+                            ) + ", " + String.format(
+                                Locale.US, "%.5f", rep.optDouble("lng")
+                            ) + " · " + rep.optString("tzId", "") +
+                                    " · " + relTime(rep.optLong("ts", 0)) + "上报"
+                        } else "暂无读数，打开该应用后上报"
+                        BasicComponent(
+                            title = appLabel(pkg) +
+                                    if (userId == 999) " · 双开" else "",
+                            summary = "画像：" + eff.label + "\n" + readLine,
+                            startAction = {
+                                Box(modifier = Modifier.padding(end = 12.dp)) {
+                                    AppIcon(pkg)
+                                }
+                            },
+                        )
+                    }
+                }
+            }
             if (!selfOk) {
                 item {
                     SectionTitle(text = "自检注入")
@@ -1768,7 +1889,7 @@ class SettingsActivity : ComponentActivity() {
             contentPadding = padding,
         ) {
             item {
-                SectionTitle(text = "画像预设", first = true)
+                SectionTitle(text = "默认画像", first = true)
                 Card {
                     ProfileCatalog.PRESETS.forEachIndexed { idx, preset ->
                         BasicComponent(
@@ -1882,6 +2003,51 @@ class SettingsActivity : ComponentActivity() {
                             )
                         }
                     }
+                }
+            }
+            item {
+                SectionTitle(text = "按应用画像")
+                Card {
+                    val entries = appProfileEntries()
+                    if (entries.isEmpty()) {
+                        BasicComponent(
+                            title = "暂无作用域应用",
+                            summary = "先在作用域页勾选应用",
+                        )
+                    }
+                    entries.forEach { (userId, pkg) ->
+                        val key = ProfileCatalog.appProfileKey(userId, pkg)
+                        val assigned = appProfiles[key]
+                        val selected = if (assigned == null) 0 else
+                            ProfileCatalog.PRESETS.indexOfFirst {
+                                it.id == assigned
+                            } + 1
+                        OverlayDropdownPreference(
+                            items = listOf(
+                                "跟随默认（" + profile.label + "）"
+                            ) + ProfileCatalog.PRESETS.map {
+                                flagOf(it.country) + " " + it.label
+                            },
+                            selectedIndex = selected.coerceAtLeast(0),
+                            title = appLabel(pkg) +
+                                    if (userId == 999) " · 双开" else "",
+                            summary = pkg + " · 当前：" +
+                                    effectiveProfile(userId, pkg).label,
+                            onSelectedIndexChange = { idx ->
+                                setAppProfile(
+                                    userId, pkg,
+                                    if (idx == 0) null
+                                    else ProfileCatalog.PRESETS
+                                        .getOrNull(idx - 1)?.id
+                                )
+                            },
+                        )
+                    }
+                    Text(
+                        text = "没单独选的应用跟随默认画像。改完重启对应应用生效。",
+                        fontSize = 13.sp,
+                        modifier = Modifier.padding(16.dp),
+                    )
                 }
             }
             item {
@@ -2426,6 +2592,7 @@ class SettingsActivity : ComponentActivity() {
         private const val UI_PREFS = "musemask_ui"
         private const val KEY_DARK_MODE = "dark_mode"
         private const val KEY_PROFILE = "profile_json"
+        private const val KEY_APP_PROFILES = "app_profiles_json"
         private const val KEY_IP_ECHO_URL = "ip_echo_url"
         private const val KEY_IP_GEO_URL = "ip_geo_url"
         private const val KEY_IP_REQUEST_TS = "ip_check_request_ts"

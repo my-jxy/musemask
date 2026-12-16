@@ -43,7 +43,9 @@ import io.github.libxposed.api.XposedModuleInterface;
 /**
  * Muse 伪装模块：定位 / 时区语言 / SIM / VPN 痕迹 / 机型 / Wi-Fi / 基站，
  * 七项共用一份可配置画像（ProfileCatalog 预设库 + 远程偏好 JSON），
- * 全部 Java 层 hook。默认预设为美国洛杉矶，与早期固定口径一致。
+ * 全部 Java 层 hook。画像按应用指派（app_profiles_json：
+ * "<userId>:<pkg>" -> 预设 id），未指派的应用跟随默认画像
+ * （profile_json）。
  */
 public class MuseMaskModule extends XposedModule {
 
@@ -58,6 +60,10 @@ public class MuseMaskModule extends XposedModule {
 
     private static volatile ProfileCatalog.Profile profile =
             ProfileCatalog.defaultProfile();
+
+    // Where the effective profile came from ("default",
+    // "default(self)", "app:<userId>:<pkg>"); log/diagnostic only.
+    private static volatile String profileSource = "default";
 
     private static ProfileCatalog.DevicePreset device() {
         return profile.device();
@@ -99,8 +105,9 @@ public class MuseMaskModule extends XposedModule {
         // self-check reads spoofed values.
         boolean isSelf = TARGET_SELF.equals(pkg);
         appLoader = param.getClassLoader();
-        readConfig();
+        readConfig(pkg, isSelf);
         mlog("MuseMask active in " + pkg + " profile=" + profile.id
+                + " source=" + profileSource
                 + " device=" + profile.devicePresetId
                 + " loc=" + cfgLoc + " tz=" + cfgTz
                 + " sim=" + cfgSim + " vpn=" + cfgVpn
@@ -182,6 +189,7 @@ public class MuseMaskModule extends XposedModule {
     // ---------------- 出口 IP（目标进程内查询） ----------------
 
     private static final String KEY_IP_REQUEST_TS = "ip_check_request_ts";
+    private static final String KEY_APP_PROFILES = "app_profiles_json";
     private static final String KEY_IP_CHECK_ENABLED = "ip_check_enabled";
     private static final String KEY_IP_ECHO_URL = "ip_echo_url";
     private static final String KEY_IP_GEO_URL = "ip_geo_url";
@@ -408,6 +416,12 @@ public class MuseMaskModule extends XposedModule {
             if (ctx == null) return;
             SignalCollector.collect(ctx, report -> {
                 try {
+                    // Attribute the snapshot to the effective
+                    // per-app profile so the settings page can
+                    // judge it against the right story.
+                    report.put("profileId", profile.id);
+                    report.put("userId",
+                            android.os.Process.myUid() / 100000);
                     android.content.Intent i = new android.content.Intent(
                             "com.an.musemask.EXIT_READING");
                     i.setComponent(new android.content.ComponentName(
@@ -559,7 +573,7 @@ public class MuseMaskModule extends XposedModule {
         }
     }
 
-    private void readConfig() {
+    private void readConfig(String pkg, boolean isSelf) {
         try {
             SharedPreferences p = getRemotePreferences("musemask");
             cfgLoc = p.getBoolean("loc", true);
@@ -570,8 +584,24 @@ public class MuseMaskModule extends XposedModule {
             cfgWifi = p.getBoolean("wifi", true);
             cfgCell = p.getBoolean("cell", true);
             cfgWidevine = p.getBoolean("widevine", true);
-            profile = ProfileCatalog.fromJsonString(
+            ProfileCatalog.Profile def = ProfileCatalog.fromJsonString(
                     p.getString("profile_json", null));
+            // Per-app assignment: "<userId>:<pkg>" -> preset id.
+            // The settings process always reads the default
+            // profile so the home self-check shows the default
+            // story; per-app readings arrive via signal reports.
+            if (isSelf) {
+                profile = def;
+                profileSource = "default(self)";
+            } else {
+                java.util.Map<String, String> map =
+                        ProfileCatalog.parseAppProfiles(
+                                p.getString(KEY_APP_PROFILES, null));
+                int userId = android.os.Process.myUid() / 100000;
+                profile = ProfileCatalog.resolveProfile(def, map, userId, pkg);
+                profileSource = profile == def ? "default"
+                        : "app:" + ProfileCatalog.appProfileKey(userId, pkg);
+            }
             resetWalkIfBaseChanged();
         } catch (Throwable t) {
             mlog("MuseMask readConfig failed, defaults on: " + t);

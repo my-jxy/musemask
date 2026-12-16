@@ -511,6 +511,76 @@ public final class ProfileCatalog {
         }
     }
 
+    // ---------------- per-app profiles ----------------
+
+    /**
+     * Per-app profile assignment: remote-prefs key
+     * "app_profiles_json" holds a JSON object mapping
+     * "<userId>:<package>" to a preset id. A missing entry
+     * follows the default profile (the editable profile_json).
+     * The map is shared across users because LSPosed remote
+     * prefs are framework-level; the userId in the key keeps
+     * the main space and dual-open (999) assignments apart.
+     */
+    public static String appProfileKey(int userId, String pkg) {
+        return userId + ":" + pkg;
+    }
+
+    /** Parse the assignment map; null when the key is absent. */
+    public static java.util.Map<String, String> parseAppProfiles(String json) {
+        if (json == null) return null;
+        java.util.Map<String, String> out = new java.util.HashMap<>();
+        try {
+            JSONObject o = new JSONObject(json);
+            java.util.Iterator<String> keys = o.keys();
+            while (keys.hasNext()) {
+                String k = keys.next();
+                String v = o.optString(k, "");
+                if (!v.isEmpty()) out.put(k, v);
+            }
+        } catch (Throwable ignored) {}
+        return out;
+    }
+
+    public static String appProfilesToJson(java.util.Map<String, String> map) {
+        JSONObject o = new JSONObject();
+        try {
+            for (java.util.Map.Entry<String, String> e : map.entrySet()) {
+                o.put(e.getKey(), e.getValue());
+            }
+        } catch (Throwable ignored) {}
+        return o.toString();
+    }
+
+    /**
+     * Seed assignments written on first run after the per-app
+     * upgrade: Claude stays on the US profile and the dual-open
+     * Muse (user 999) stays on the US profile, while the
+     * default profile carries the main-space choice.
+     */
+    public static java.util.Map<String, String> seedAppProfiles() {
+        java.util.Map<String, String> m = new java.util.HashMap<>();
+        m.put(appProfileKey(0, "com.anthropic.claude"), US_LOS_ANGELES.id);
+        m.put(appProfileKey(999, "com.facebook.aura"), US_LOS_ANGELES.id);
+        return m;
+    }
+
+    /**
+     * Effective profile for one app in one user. A null map
+     * means the assignment key was never written (pre-upgrade
+     * install): the seed assignments apply so behaviour is
+     * correct before the settings app migrates the key.
+     */
+    public static Profile resolveProfile(Profile def,
+            java.util.Map<String, String> map, int userId, String pkg) {
+        java.util.Map<String, String> effective =
+                map != null ? map : seedAppProfiles();
+        String id = effective.get(appProfileKey(userId, pkg));
+        if (id == null) return def;
+        Profile p = presetById(id);
+        return p != null ? p : def;
+    }
+
     private static double clamp(double v, double lo, double hi) {
         return Math.max(lo, Math.min(hi, v));
     }
