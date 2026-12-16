@@ -305,7 +305,7 @@ public final class ProfileCatalog {
 
     public static final Carrier CSL_HK = new Carrier(
             "CSL", "454", "00", "hk",
-            "89854001234567890124", "454001234567890", 89012,
+            "89854001234567890122", "454001234567890", 89012,
             new int[]{2109876, 2109877, 2109888},
             new int[]{100, 101, 44},
             new int[]{1650, 3100, 3775},
@@ -526,7 +526,15 @@ public final class ProfileCatalog {
         return userId + ":" + pkg;
     }
 
-    /** Parse the assignment map; null when the key is absent. */
+    /**
+     * Parse the assignment map; null when the key is absent or
+     * the stored JSON is corrupt. Null (not an empty map) on
+     * corruption is deliberate: callers fall back to the seed
+     * assignments, so a damaged value cannot silently drop the
+     * Claude / dual-open US assignments back to the default
+     * profile. A valid "{}" still parses to an empty map and
+     * is respected as "user cleared every assignment".
+     */
     public static java.util.Map<String, String> parseAppProfiles(String json) {
         if (json == null) return null;
         java.util.Map<String, String> out = new java.util.HashMap<>();
@@ -538,8 +546,27 @@ public final class ProfileCatalog {
                 String v = o.optString(k, "");
                 if (!v.isEmpty()) out.put(k, v);
             }
-        } catch (Throwable ignored) {}
+        } catch (Throwable t) {
+            return null;
+        }
         return out;
+    }
+
+    /** Luhn check over a digit string (ICCID check digit). */
+    public static boolean luhnValid(String digits) {
+        if (digits == null || digits.isEmpty()) return false;
+        int sum = 0;
+        for (int i = 0; i < digits.length(); i++) {
+            char c = digits.charAt(digits.length() - 1 - i);
+            if (c < '0' || c > '9') return false;
+            int d = c - '0';
+            if (i % 2 == 1) {
+                d *= 2;
+                if (d > 9) d -= 9;
+            }
+            sum += d;
+        }
+        return sum % 10 == 0;
     }
 
     public static String appProfilesToJson(java.util.Map<String, String> map) {

@@ -153,13 +153,21 @@ public class ExitReadingReceiver extends BroadcastReceiver {
             out.put("country", in.optString("country", ""));
             out.put("ts", in.optLong("ts", System.currentTimeMillis()));
             out.put("pkg", pkg);
-            out.put("userId", in.optInt("userId", 0));
+            int userId = in.optInt("userId", 0);
+            out.put("userId", userId);
             android.util.Log.i("MuseMask",
                     "exitReading store reading pkg=" + pkg
+                            + " user=" + userId
                             + " sender=" + sender);
+            // Key by user as well as package, matching
+            // signal_report_<userId>:<pkg>: the same app in the
+            // main space and dual-open (999) can exit through
+            // different networks, and their readings must not
+            // overwrite each other.
             context.getSharedPreferences(LOCAL_PREFS, Context.MODE_PRIVATE)
                     .edit()
-                    .putString("exit_reading_" + pkg, out.toString())
+                    .putString("exit_reading_" + userId + ":" + pkg,
+                            out.toString())
                     .apply();
         } catch (Exception ignored) {}
     }

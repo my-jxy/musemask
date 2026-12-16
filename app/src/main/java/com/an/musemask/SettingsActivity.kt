@@ -7,6 +7,7 @@ import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
+import android.os.UserManager
 import android.util.Log
 import android.widget.ImageView
 import androidx.activity.ComponentActivity
@@ -499,9 +500,36 @@ class SettingsActivity : ComponentActivity() {
     ): ProfileCatalog.Profile =
         ProfileCatalog.resolveProfile(profile, appProfiles, userId, pkg)
 
+    /**
+     * Whether a dual-open (clone) user 999 exists on this
+     * device. The 999 row is only surfaced then; on a phone
+     * without dual apps it would be a permanent dead row.
+     * Any failure keeps the row (previous behaviour).
+     */
+    private fun hasDualUser(): Boolean = try {
+        val um = getSystemService(UserManager::class.java)
+        // UserHandle.getIdentifier() is hidden in the SDK stub;
+        // read it reflectively, falling back to the stable
+        // "UserHandle{<id>}" toString form.
+        um?.userProfiles?.any { handle ->
+            val id = try {
+                handle.javaClass.getMethod("getIdentifier")
+                    .invoke(handle) as? Int
+            } catch (t: Throwable) {
+                null
+            } ?: handle.toString()
+                .substringAfter('{').substringBefore('}')
+                .toIntOrNull()
+            id == 999
+        } ?: true
+    } catch (t: Throwable) {
+        true
+    }
+
     /** (userId, pkg) rows shown in the per-app list. */
     private fun appProfileEntries(): List<Pair<Int, String>> {
         val out = LinkedHashSet<Pair<Int, String>>()
+        val dual = hasDualUser()
         val scope = scopeList
         if (scope != null) {
             for (pkg in scope) {
@@ -509,8 +537,9 @@ class SettingsActivity : ComponentActivity() {
             }
             // Dual-open Muse lives in user 999; the framework
             // scope list only names packages, so surface the
-            // 999 row whenever Muse is scoped.
-            if (scope.contains("com.facebook.aura")) {
+            // 999 row whenever Muse is scoped and a dual-open
+            // user actually exists.
+            if (dual && scope.contains("com.facebook.aura")) {
                 out.add(999 to "com.facebook.aura")
             }
         } else {
@@ -526,7 +555,9 @@ class SettingsActivity : ComponentActivity() {
             val sep = key.indexOf(':')
             if (sep > 0) {
                 val uid = key.substring(0, sep).toIntOrNull()
-                if (uid != null) out.add(uid to key.substring(sep + 1))
+                if (uid != null && (uid != 999 || dual)) {
+                    out.add(uid to key.substring(sep + 1))
+                }
             }
         }
         return out.sortedWith(
@@ -534,10 +565,16 @@ class SettingsActivity : ComponentActivity() {
         )
     }
 
-    /** One check row on an app's detail page. */
+    /**
+     * One check row on an app's detail page. Three states, the
+     * same calibre as the list dot and the self overview:
+     * 0 = matches the profile, 1 = contradicts it, 2 = unknown
+     * (no reading yet, stale, or the app lacks the permission).
+     * Unknown never counts as an abnormality.
+     */
     private class AppCheck(
         val title: String,
-        val ok: Boolean,
+        val state: Int,
         val detail: String,
     )
 
@@ -561,11 +598,11 @@ class SettingsActivity : ComponentActivity() {
 
         // 注入状态
         if (rep == null) {
-            out.add(AppCheck("注入状态", false,
+            out.add(AppCheck("注入状态", 2,
                 "暂无信号上报，打开该应用后自动上报"))
         } else {
             val hooked = rep.optBoolean("hooked")
-            out.add(AppCheck("注入状态", hooked,
+            out.add(AppCheck("注入状态", if (hooked) 0 else 1,
                 if (hooked) "模块已注入该应用进程"
                 else "模块未注入，读到的是真实信号"))
         }
@@ -573,7 +610,7 @@ class SettingsActivity : ComponentActivity() {
         // 定位
         if (rep != null) {
             if (!rep.optBoolean("hasLoc")) {
-                out.add(AppCheck("定位", false,
+                out.add(AppCheck("定位", 2,
                     "无定位读数（该应用可能未获定位权限）"))
             } else {
                 val lat = rep.optDouble("lat")
@@ -584,7 +621,7 @@ class SettingsActivity : ComponentActivity() {
                 // leaves generous room while still catching a
                 // wrong-city reading.
                 val ok = dLat < 0.005 && dLng < 0.005
-                out.add(AppCheck("定位", ok,
+                out.add(AppCheck("定位", if (ok) 0 else 1,
                     "读数 " + fmt(lat) + ", " + fmt(lng) +
                             if (ok) "，与画像一致"
                             else "，期望 " + fmt(eff.lat) + ", " +
@@ -593,14 +630,24 @@ class SettingsActivity : ComponentActivity() {
 
             // 时区
             val tz = rep.optString("tzId", "")
-            out.add(AppCheck("时区", tz == eff.tzId,
+            out.add(AppCheck("时区",
+                when {
+                    tz.isEmpty() -> 2
+                    tz == eff.tzId -> 0
+                    else -> 1
+                },
                 "读数 " + tz.ifEmpty { "（空）" } +
                         if (tz == eff.tzId) "，与画像一致"
                         else "，期望 " + eff.tzId))
 
             // 语言
             val loc = rep.optString("localeTag", "")
-            out.add(AppCheck("语言", loc == eff.languageTag,
+            out.add(AppCheck("语言",
+                when {
+                    loc.isEmpty() -> 2
+                    loc == eff.languageTag -> 0
+                    else -> 1
+                },
                 "读数 " + loc.ifEmpty { "（空）" } +
                         if (loc == eff.languageTag) "，与画像一致"
                         else "，期望 " + eff.languageTag))
@@ -609,7 +656,12 @@ class SettingsActivity : ComponentActivity() {
             val op = rep.optString("simOperator", "")
             val opName = rep.optString("simOperatorName", "")
             val wantOp = eff.carrier.mccMnc()
-            out.add(AppCheck("运营商", op == wantOp,
+            out.add(AppCheck("运营商",
+                when {
+                    op.isEmpty() -> 2
+                    op == wantOp -> 0
+                    else -> 1
+                },
                 "读数 " + opName + " " + op +
                         if (op == wantOp) "，与画像一致"
                         else "，期望 " + eff.carrier.name + " " + wantOp))
@@ -619,23 +671,29 @@ class SettingsActivity : ComponentActivity() {
             val dev = eff.device()
             val modelOk = model == dev.model &&
                     rep.optString("fingerprint", "") == dev.fingerprint
-            out.add(AppCheck("机型指纹", modelOk,
+            out.add(AppCheck("机型指纹",
+                when {
+                    model.isEmpty() -> 2
+                    modelOk -> 0
+                    else -> 1
+                },
                 "读数 " + model.ifEmpty { "（空）" } +
                         if (modelOk) "，与画像机型一致"
                         else "，期望 " + dev.model))
         }
 
-        // 出口 IP（该应用进程内实测）
+        // 出口 IP（该应用进程内实测）。Freshness gates the
+        // verdict the same way as the overview: a stale or
+        // failed reading is unknown, never a contradiction.
         val wantCountry = eff.country.uppercase(Locale.US)
         when {
-            exit == null -> out.add(AppCheck("出口 IP", false,
+            exit == null -> out.add(AppCheck("出口 IP", 2,
                 "未检测，打开该应用后自动检测"))
-            exit.ip.isEmpty() -> out.add(AppCheck("出口 IP", false,
-                "检测失败 · " + relTime(exit.ts) +
-                        "检测，点「请求刷新出口」重试"))
+            exit.state != 0 -> out.add(AppCheck("出口 IP", 2,
+                exit.note + "，点「请求刷新出口」重试"))
             else -> {
                 val countryOk = exit.country == wantCountry
-                out.add(AppCheck("出口 IP", countryOk,
+                out.add(AppCheck("出口 IP", if (countryOk) 0 else 1,
                     exit.ip + " · " + exit.country + " · " +
                             relTime(exit.ts) + "检测" +
                             if (countryOk) "，与画像国家一致"
@@ -649,7 +707,7 @@ class SettingsActivity : ComponentActivity() {
             val ts = rep.optLong("ts", 0)
             val fresh = System.currentTimeMillis() - ts <
                     EXIT_READING_MAX_AGE_MS
-            out.add(AppCheck("信号新鲜度", fresh,
+            out.add(AppCheck("信号新鲜度", if (fresh) 0 else 2,
                 relTime(ts) + "上报" +
                         if (fresh) "" else "，读数已过期，打开该应用刷新"))
         }
@@ -674,7 +732,8 @@ class SettingsActivity : ComponentActivity() {
         val pkg = key.substring(sep + 1)
         val eff = effectiveProfile(userId, pkg)
         val checks = appChecks(userId, pkg)
-        val bad = checks.count { !it.ok }
+        val bad = checks.count { it.state == 1 }
+        val unk = checks.count { it.state == 2 }
         LazyColumn(
             modifier = modifier.padding(horizontal = 12.dp),
             contentPadding = padding,
@@ -699,8 +758,9 @@ class SettingsActivity : ComponentActivity() {
                             text = "画像：" + eff.label + " · " +
                                     when {
                                         checks.isEmpty() -> "暂无读数"
-                                        bad == 0 -> "全部正常"
-                                        else -> bad.toString() + " 项异常"
+                                        bad > 0 -> bad.toString() + " 项异常"
+                                        unk > 0 -> unk.toString() + " 项待确认"
+                                        else -> "全部正常"
                                     },
                             fontSize = 13.sp,
                         )
@@ -732,7 +792,11 @@ class SettingsActivity : ComponentActivity() {
                                     modifier = Modifier.padding(end = 12.dp)
                                 ) {
                                     StatusDot(
-                                        if (check.ok) GREEN else RED
+                                        when (check.state) {
+                                            0 -> GREEN
+                                            1 -> RED
+                                            else -> DOT_GRAY
+                                        }
                                     )
                                 }
                             },
@@ -1004,13 +1068,23 @@ class SettingsActivity : ComponentActivity() {
         for ((key, value) in local.all) {
             if (!key.startsWith("exit_reading_") || value !is String) continue
             val r = ExitReading()
-            r.pkg = key.removePrefix("exit_reading_")
+            // Keys are exit_reading_<userId>:<pkg> (per-user, like
+            // signal_report_); pre-v1.0.8 keys have no user prefix
+            // and fall back to the userId inside the payload.
+            val suffix = key.removePrefix("exit_reading_")
+            val sep = suffix.indexOf(':')
+            if (sep > 0) {
+                r.userId = suffix.substring(0, sep).toIntOrNull() ?: 0
+                r.pkg = suffix.substring(sep + 1)
+            } else {
+                r.pkg = suffix
+            }
             try {
                 val o = JSONObject(value)
                 r.ip = o.optString("ip", "")
                 r.country = o.optString("country", "").uppercase(Locale.US)
                 r.ts = o.optLong("ts", 0)
-                r.userId = o.optInt("userId", 0)
+                if (sep <= 0) r.userId = o.optInt("userId", 0)
             } catch (e: Exception) {
                 r.note = "未检测（读数损坏）"
                 out.add(r)
@@ -1732,12 +1806,23 @@ class SettingsActivity : ComponentActivity() {
             Scaffold(
                 topBar = {
                     GlassTopAppBar(
-                        title = when (page) {
-                            1 -> "画像"
-                            2 -> "作用域"
-                            3 -> "设置"
-                            4 -> "使用引导"
-                            5 -> "添加作用域"
+                        title = when {
+                            page == 1 -> "画像"
+                            page == 2 -> "作用域"
+                            page == 3 -> "设置"
+                            page == 4 -> "使用引导"
+                            page == 5 -> "添加作用域"
+                            detailAppKey == SELF_DETAIL_KEY ->
+                                "Muse 伪装（自身）"
+                            detailAppKey != null -> {
+                                val dk = detailAppKey!!
+                                val dpkg = dk.substring(
+                                    dk.indexOf(':') + 1
+                                )
+                                appLabel(dpkg) +
+                                        if (dk.startsWith("999:"))
+                                            " · 双开" else ""
+                            }
                             else -> "Muse 伪装"
                         },
                         expandable = true,
@@ -1746,9 +1831,17 @@ class SettingsActivity : ComponentActivity() {
                         scrollBehavior = scrollBehavior,
                         bandBrush = bandBrush,
                         navigationIcon = {
-                            if (page == 4 || page == 5) {
+                            if (page == 4 || page == 5 ||
+                                (page == 0 && detailAppKey != null)
+                            ) {
                                 GlassIconButton(
-                                    onClick = { page = if (page == 5) 2 else 3 }
+                                    onClick = {
+                                        when {
+                                            page == 5 -> page = 2
+                                            page == 4 -> page = 3
+                                            else -> detailAppKey = null
+                                        }
+                                    }
                                 ) {
                                     Icon(
                                         painter = rememberSymbolPainter(
@@ -1905,6 +1998,11 @@ class SettingsActivity : ComponentActivity() {
     @Composable
     private fun HomePage(modifier: Modifier, padding: PaddingValues) {
         val detailKey = detailAppKey
+        // System back from a detail page returns to the app
+        // list; only the list itself lets back exit the app.
+        BackHandler(enabled = detailKey != null) {
+            detailAppKey = null
+        }
         if (detailKey != null) {
             if (detailKey == SELF_DETAIL_KEY) {
                 SelfDetailPage(modifier, padding)
@@ -1965,21 +2063,24 @@ class SettingsActivity : ComponentActivity() {
                     entries.forEach { (userId, pkg) ->
                         val eff = effectiveProfile(userId, pkg)
                         val checks = appChecks(userId, pkg)
-                        val bad = checks.count { !it.ok }
+                        val bad = checks.count { it.state == 1 }
+                        val unk = checks.count { it.state == 2 }
                         val exit = exitReadings.firstOrNull {
                             it.pkg == pkg && it.userId == userId
                         }
                         val exitLine = when {
                             exit == null -> "出口未检测"
                             exit.ip.isEmpty() -> "出口检测失败"
+                            exit.state != 0 -> "出口已过期"
                             else -> "出口 " + exit.ip +
                                     (if (exit.country.isNotEmpty())
                                         " · " + exit.country else "")
                         }
                         val stateText = when {
                             checks.isEmpty() -> "暂无读数"
-                            bad == 0 -> "全部正常"
-                            else -> bad.toString() + " 项异常"
+                            bad > 0 -> bad.toString() + " 项异常"
+                            unk > 0 -> unk.toString() + " 项待确认"
+                            else -> "全部正常"
                         }
                         ArrowPreference(
                             title = appLabel(pkg) +
@@ -1997,8 +2098,9 @@ class SettingsActivity : ComponentActivity() {
                                     StatusDot(
                                         when {
                                             checks.isEmpty() -> DOT_GRAY
-                                            bad == 0 -> GREEN
-                                            else -> RED
+                                            bad > 0 -> RED
+                                            unk > 0 -> DOT_GRAY
+                                            else -> GREEN
                                         }
                                     )
                                 }

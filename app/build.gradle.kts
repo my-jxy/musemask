@@ -27,8 +27,8 @@ android {
         applicationId = "com.an.musemask"
         minSdk = 26
         targetSdk = 35
-        versionCode = 107
-        versionName = "1.0.7"
+        versionCode = 108
+        versionName = "1.0.8"
     }
 
     signingConfigs {
@@ -69,6 +69,10 @@ kotlin {
 }
 
 dependencies {
+    testImplementation("junit:junit:4.13.2")
+    // Real org.json on the JVM so ProfileCatalog's JSON paths
+    // run in unit tests instead of hitting android.jar stubs.
+    testImplementation("org.json:json:20240303")
     compileOnly("io.github.libxposed:api:102.0.0")
     implementation("io.github.libxposed:service:102.0.0")
     // Settings / self-check / guide UI: Kotlin + Compose + Miuix
