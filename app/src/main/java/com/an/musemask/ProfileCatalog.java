@@ -303,8 +303,17 @@ public final class ProfileCatalog {
             new int[]{3, 28, 3},
             432109876L, 180, 634080, 78);
 
+    public static final Carrier CSL_HK = new Carrier(
+            "CSL", "454", "00", "hk",
+            "89854001234567890124", "454001234567890", 89012,
+            new int[]{2109876, 2109877, 2109888},
+            new int[]{100, 101, 44},
+            new int[]{1650, 3100, 3775},
+            new int[]{3, 7, 8},
+            543210987L, 160, 634080, 78);
+
     public static final List<Carrier> CARRIERS = Arrays.asList(
-            ATT_US, ROGERS_CA, EE_GB, VODAFONE_DE, DOCOMO_JP, SINGTEL_SG, TELSTRA_AU);
+            ATT_US, ROGERS_CA, EE_GB, VODAFONE_DE, DOCOMO_JP, SINGTEL_SG, TELSTRA_AU, CSL_HK);
 
     public static Carrier carrierByMccMnc(String mccMnc) {
         for (Carrier c : CARRIERS) {
@@ -450,9 +459,16 @@ public final class ProfileCatalog {
             new String[]{"Telstra WiFi", "Optus WiFi", "TPG WiFi"},
             PIXEL_9_PRO.id);
 
+    public static final Profile HK_HONG_KONG = new Profile(
+            "hk-hong-kong", "香港 · 中环", "hk", "Hong Kong",
+            22.2819, 114.1583, 10, "Asia/Hong_Kong", "zh-HK",
+            CSL_HK, "HKBN-5G", "8c:3b:ad:12:34:56",
+            new String[]{"csl Wi-Fi", "PCCW Wi-Fi", "HKBN-2.4G"},
+            PIXEL_9_PRO.id);
+
     public static final List<Profile> PRESETS = Arrays.asList(
             US_LOS_ANGELES, US_NEW_YORK, CA_TORONTO, GB_LONDON,
-            DE_FRANKFURT, JP_TOKYO, SG_SINGAPORE, AU_SYDNEY);
+            DE_FRANKFURT, JP_TOKYO, SG_SINGAPORE, AU_SYDNEY, HK_HONG_KONG);
 
     public static Profile defaultProfile() {
         return US_LOS_ANGELES.copy();

@@ -2476,6 +2476,7 @@ class SettingsActivity : ComponentActivity() {
             "jp" -> "🇯🇵"
             "sg" -> "🇸🇬"
             "au" -> "🇦🇺"
+            "hk" -> "🇭🇰"
             else -> "🌐"
         }
 
@@ -2506,6 +2507,7 @@ class SettingsActivity : ComponentActivity() {
             "Europe/Berlin" -> "柏林时间"
             "Asia/Tokyo" -> "东京时间"
             "Asia/Singapore" -> "新加坡时间"
+            "Asia/Hong_Kong" -> "香港时间"
             "Australia/Sydney" -> "悉尼时间"
             "Asia/Shanghai" -> "北京时间"
             else -> tzId
@@ -2520,6 +2522,7 @@ class SettingsActivity : ComponentActivity() {
             "en-SG" -> "英语（新加坡）"
             "en-AU" -> "英语（澳大利亚）"
             "zh-CN" -> "中文（简体）"
+            "zh-HK" -> "中文（繁体·香港）"
             else -> tag
         }
 
