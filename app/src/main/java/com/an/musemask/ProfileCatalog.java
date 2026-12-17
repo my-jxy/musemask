@@ -410,6 +410,13 @@ public final class ProfileCatalog {
             new String[]{"xfinitywifi", "ATT-WIFI-5G", "HomeWiFi"},
             PIXEL_9_PRO.id);
 
+    public static final Profile US_HONOLULU = new Profile(
+            "us-honolulu", "美国 · 檀香山 (夏威夷)", "us", "United States",
+            21.3099, -157.8581, 5, "Pacific/Honolulu", "en-US",
+            ATT_US, "SpectrumWiFi-5G", "f4:03:2a:12:34:56",
+            new String[]{"SpectrumWiFi", "HawaiianTelcom", "xfinitywifi"},
+            PIXEL_9_PRO.id);
+
     public static final Profile US_NEW_YORK = new Profile(
             "us-new-york", "美国 · 纽约", "us", "United States",
             40.7128, -74.0060, 10, "America/New_York", "en-US",
@@ -467,7 +474,7 @@ public final class ProfileCatalog {
             PIXEL_9_PRO.id);
 
     public static final List<Profile> PRESETS = Arrays.asList(
-            US_LOS_ANGELES, US_NEW_YORK, CA_TORONTO, GB_LONDON,
+            US_LOS_ANGELES, US_HONOLULU, US_NEW_YORK, CA_TORONTO, GB_LONDON,
             DE_FRANKFURT, JP_TOKYO, SG_SINGAPORE, AU_SYDNEY, HK_HONG_KONG);
 
     public static Profile defaultProfile() {
@@ -587,8 +594,8 @@ public final class ProfileCatalog {
      */
     public static java.util.Map<String, String> seedAppProfiles() {
         java.util.Map<String, String> m = new java.util.HashMap<>();
-        m.put(appProfileKey(0, "com.anthropic.claude"), US_LOS_ANGELES.id);
-        m.put(appProfileKey(999, "com.facebook.aura"), US_LOS_ANGELES.id);
+        m.put(appProfileKey(0, "com.anthropic.claude"), US_HONOLULU.id);
+        m.put(appProfileKey(999, "com.facebook.aura"), US_HONOLULU.id);
         return m;
     }
 

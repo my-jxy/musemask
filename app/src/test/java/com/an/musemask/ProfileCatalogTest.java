@@ -51,10 +51,10 @@ public class ProfileCatalogTest {
         // Non-US default so seed-vs-default is distinguishable.
         ProfileCatalog.Profile def = ProfileCatalog.HK_HONG_KONG;
         // Corrupt -> seed: Claude and dual-open stay on US.
-        assertEquals(ProfileCatalog.US_LOS_ANGELES.id,
+        assertEquals(ProfileCatalog.US_HONOLULU.id,
                 ProfileCatalog.resolveProfile(def, null,
                         0, "com.anthropic.claude").id);
-        assertEquals(ProfileCatalog.US_LOS_ANGELES.id,
+        assertEquals(ProfileCatalog.US_HONOLULU.id,
                 ProfileCatalog.resolveProfile(def, null,
                         999, "com.facebook.aura").id);
         // Valid empty map -> default profile wins.
