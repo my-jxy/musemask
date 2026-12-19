@@ -468,7 +468,7 @@ public final class ProfileCatalog {
 
     public static final Profile HK_HONG_KONG = new Profile(
             "hk-hong-kong", "香港 · 中环", "hk", "Hong Kong",
-            22.2819, 114.1583, 10, "Asia/Hong_Kong", "zh-HK",
+            22.2819, 114.1583, 10, "Asia/Hong_Kong", "zh-CN",
             CSL_HK, "HKBN-5G", "8c:3b:ad:12:34:56",
             new String[]{"csl Wi-Fi", "PCCW Wi-Fi", "HKBN-2.4G"},
             PIXEL_9_PRO.id);
