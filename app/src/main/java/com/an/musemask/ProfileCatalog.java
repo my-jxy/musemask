@@ -405,21 +405,21 @@ public final class ProfileCatalog {
     // exactly, so existing installs see no reading change.
     public static final Profile US_LOS_ANGELES = new Profile(
             "us-los-angeles", "美国 · 洛杉矶 (Whittier)", "us", "United States",
-            33.965, -118.036, 38, "America/Los_Angeles", "en-US",
+            33.965, -118.036, 38, "America/Los_Angeles", "zh-CN",
             ATT_US, "NETGEAR-5G", "3c:37:86:12:34:56",
             new String[]{"xfinitywifi", "ATT-WIFI-5G", "HomeWiFi"},
             PIXEL_9_PRO.id);
 
     public static final Profile US_HONOLULU = new Profile(
             "us-honolulu", "美国 · 檀香山 (夏威夷)", "us", "United States",
-            21.3099, -157.8581, 5, "Pacific/Honolulu", "en-US",
+            21.3099, -157.8581, 5, "Pacific/Honolulu", "zh-CN",
             ATT_US, "SpectrumWiFi-5G", "f4:03:2a:12:34:56",
             new String[]{"SpectrumWiFi", "HawaiianTelcom", "xfinitywifi"},
             PIXEL_9_PRO.id);
 
     public static final Profile US_NEW_YORK = new Profile(
             "us-new-york", "美国 · 纽约", "us", "United States",
-            40.7128, -74.0060, 10, "America/New_York", "en-US",
+            40.7128, -74.0060, 10, "America/New_York", "zh-CN",
             ATT_US, "NETGEAR-5G", "3c:37:86:12:34:56",
             new String[]{"xfinitywifi", "ATT-WIFI-5G", "HomeWiFi"},
             PIXEL_9_PRO.id);
